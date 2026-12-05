@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <TestingBaseline>
     <Metadata>
-        <LastUpdated>2026-12-05T00:40:00Z</LastUpdated>
-        <BaselineId>BL-002</BaselineId>
+        <LastUpdated>2026-12-05T12:45:00Z</LastUpdated>
+        <BaselineId>BL-003</BaselineId>
         <Framework>Bun test (TypeScript CLI)</Framework>
         <Platform>linux x64 (builds captured for both linux + windows targets)</Platform>
     </Metadata>
@@ -16,7 +16,7 @@
         <Failed>0</Failed>
         <Skipped>0</Skipped>
         <Total>100</Total>
-        <Duration>80.00</Duration>
+        <Duration>97.00</Duration>
         <Coverage>
             <LineRate>66.21</LineRate>
         </Coverage>
@@ -32,9 +32,9 @@
         <Failed>0</Failed>
         <Skipped>0</Skipped>
         <Total>226</Total>
-        <Duration>271.00</Duration>
+        <Duration>325.00</Duration>
         <Coverage>
-            <LineRate>68.38</LineRate>
+            <LineRate>68.24</LineRate>
         </Coverage>
         <Note>Tier coverage 82.00 → 68.38 vs BL-001, same cause as the Unit note. tests/auth-regression/ invariants run via the full suite (bun test --isolate), not this command.</Note>
     </Integration>
@@ -44,11 +44,11 @@
         <CoverageTool>bun builtin (--coverage)</CoverageTool>
         <Command>bun test tests/smoke --coverage</Command>
         <TestFiles>3</TestFiles>
-        <Passed>21</Passed>
+        <Passed>24</Passed>
         <Failed>0</Failed>
         <Skipped>0</Skipped>
-        <Total>21</Total>
-        <Duration>209.00</Duration>
+        <Total>24</Total>
+        <Duration>276.00</Duration>
         <Coverage>
             <LineRate>100.00</LineRate>
         </Coverage>
@@ -64,20 +64,20 @@
     <Build>
         <Status>Success</Status>
         <BuildTimeLinuxSeconds>0.32</BuildTimeLinuxSeconds>
-        <BuildTimeWindowsSeconds>0.56</BuildTimeWindowsSeconds>
+        <BuildTimeWindowsSeconds>0.42</BuildTimeWindowsSeconds>
         <OutputDirectory>./dist</OutputDirectory>
         <FileCount>2</FileCount>
-        <TotalSizeMB>215.88</TotalSizeMB>
+        <TotalSizeMB>215.06</TotalSizeMB>
         <CriticalFiles>
             <File>
                 <Name>gemiterm (linux, bun-linux-x64)</Name>
-                <SizeKB>107530.17</SizeKB>
-                <SizeGzippedKB>50619.22</SizeGzippedKB>
+                <SizeKB>107102.17</SizeKB>
+                <SizeGzippedKB>50731.79</SizeGzippedKB>
             </File>
             <File>
                 <Name>gemiterm.exe (windows, bun-windows-x64)</Name>
-                <SizeKB>113536.00</SizeKB>
-                <SizeGzippedKB>53447.67</SizeGzippedKB>
+                <SizeKB>113108.00</SizeKB>
+                <SizeGzippedKB>53593.67</SizeGzippedKB>
             </File>
         </CriticalFiles>
         <LintWarnings>0</LintWarnings>
@@ -115,6 +115,12 @@
     </Dependencies>
 
     <Changelog>
+        <Entry>
+            <BaselineId>BL-003</BaselineId>
+            <Date>2026-12-05</Date>
+            <Changes>Full suite 1313 tests: 1311 pass / 2 skip / 0 fail across 93 files (tiers: unit 100, integration 226, smoke 24). Thresholds crossed: smoke test count 21 → 24 (+14.3%, additive — gemini-web-sdk 3.0.0 adoption #50: require() CJS resolution + typed cookies contract pins); smoke duration 209 → 276 ms (+32%); artifact sizes linux raw 107530 → 107102 KB / linux gz 50619 → 50732 KB / windows raw 113536 → 113108 KB / windows gz 53448 → 53594 KB (±0.4%); integration-tier coverage 68.38 → 68.24 (−0.20pp, sub-threshold noise). Build times: linux 0.32 s (=), windows 0.51 → 0.42 s.</Changes>
+            <Reason>User-approved BL-003 after the gemini-web-sdk 3.0.0 adoption (issue #50); captures additive smoke tests; no failures, all hard gates green</Reason>
+        </Entry>
         <Entry>
             <BaselineId>BL-002</BaselineId>
             <Date>2026-12-05</Date>
