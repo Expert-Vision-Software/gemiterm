@@ -6,6 +6,8 @@
 // the "must validate / must fail tier-1" contracts are documented on the
 // fixture builders in fixtures.ts.
 import { describe, test, expect } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { Cookie } from "../../src/core/types.ts";
 import { filterToGeminiDomains, isAllowedGeminiDomain } from "../../src/auth/auth-constants.ts";
 import {
@@ -122,5 +124,41 @@ describe("auth-regression: post-Nov fixture shapes", () => {
         expect(row.value, `${build.name} ${row.name}`).toMatch(/^synthetic\./);
       }
     }
+  });
+});
+
+// Doc-pointer invariant (ticket #46, T8): the canonical lifecycle doc is the
+// authority these fixture shapes were derived from (AGENTS.md docs authority
+// order). These fixtures encode the 2026-12-05 ablation rows — the doc must
+// keep recording them, name the executable policy, and reference the
+// OpenSpec change — so a docs-only edit cannot silently drop the post-Nov
+// rule the fixtures and the validator enforce.
+describe("auth-regression: lifecycle doc records the post-Nov rule", () => {
+  const doc = readFileSync(
+    join(import.meta.dir, "..", "..", "docs", "auth-cookie-lifecycle.md"),
+    "utf-8",
+  );
+
+  test("§3.3 carries the 2026-12-05 update marker", () => {
+    expect(doc).toContain("UPDATED 2026-12-05");
+  });
+
+  test("the OSID requirement record is present (ablation rows 3/6: 302 without host-only OSID)", () => {
+    expect(doc).toContain("`OSID` @ `gemini.google.com`");
+    expect(doc).toContain("`__Secure-OSID` does not substitute");
+    expect(doc).toContain("accounts.google.com/ServiceLogin");
+  });
+
+  test("the PSIDTS waiver is stated (binding live ⇒ PSIDTS optional)", () => {
+    expect(doc).toContain("PSIDTS not required while the secondary binding is live");
+  });
+
+  test("§8 names the executable policy authority", () => {
+    expect(doc).toContain("`src/auth/cookie-policy.ts`");
+    expect(doc).toContain("executable authority");
+  });
+
+  test("the changelog references the OpenSpec change id", () => {
+    expect(doc).toContain("openspec/changes/adapt-auth-2026-11");
   });
 });
