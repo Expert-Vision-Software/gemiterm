@@ -1,3 +1,11 @@
+## [3.2.1] - 2026-12-05
+
+### Changed
+
+- **gemini-web-sdk bumped to ^3.0.0** (#50): cookie headers are now passed through the SDK's typed `cookies` constructor option instead of the legacy companion-cookie surface, and the wire-map equality pin is updated for the 3.0.0 dual-build `require()` path. Adopted with live-validated smoke tests (BL-003 baseline metrics recorded).
+
+---
+
 ## [3.2.0] - 2026-12-05
 
 ### Fixed
