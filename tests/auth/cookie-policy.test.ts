@@ -55,3 +55,101 @@ describe("hasValidSecondaryBinding", () => {
     expect(hasValidSecondaryBinding(new Set())).toBe(false);
   });
 });
+
+describe("secondaryBindingIsLive", () => {
+  const future = Math.floor(Date.now() / 1000) + 3600;
+  const past = Math.floor(Date.now() / 1000) - 3600;
+
+  test("binding rows with future expiry are live", () => {
+    const rows = [
+      cookie({ name: "APISID", expires: future }),
+      cookie({ name: "SAPISID", expires: future }),
+      cookie({ name: "LSID", domain: "accounts.google.com", expires: future }),
+    ];
+    expect(secondaryBindingIsLive(rows)).toBe(true);
+  });
+
+  test("expired binding rows are not live (binding incomplete among unexpired rows)", () => {
+    const rows = [
+      cookie({ name: "APISID", expires: future }),
+      cookie({ name: "SAPISID", expires: future }),
+      cookie({ name: "LSID", domain: "accounts.google.com", expires: past }),
+    ];
+    expect(secondaryBindingIsLive(rows)).toBe(false);
+  });
+
+  test("expired OSID falls back to the triple, which an expired LSID does not satisfy", () => {
+    const rows = [
+      cookie({ name: "OSID", domain: "gemini.google.com", expires: past }),
+      cookie({ name: "APISID", expires: future }),
+      cookie({ name: "SAPISID", expires: future }),
+    ];
+    expect(secondaryBindingIsLive(rows)).toBe(false);
+  });
+
+  test("expired OSID plus live triple is live", () => {
+    const rows = [
+      cookie({ name: "OSID", domain: "gemini.google.com", expires: past }),
+      cookie({ name: "APISID", expires: future }),
+      cookie({ name: "SAPISID", expires: future }),
+      cookie({ name: "LSID", domain: "accounts.google.com", expires: future }),
+    ];
+    expect(secondaryBindingIsLive(rows)).toBe(true);
+  });
+
+  test("session cookies (expires <= 0) count as live", () => {
+    const rows = [
+      cookie({ name: "APISID", expires: -1 }),
+      cookie({ name: "SAPISID", expires: 0 }),
+      cookie({ name: "LSID", domain: "accounts.google.com", expires: -1 }),
+    ];
+    expect(secondaryBindingIsLive(rows)).toBe(true);
+  });
+
+  test("absent expires field counts as a live session cookie", () => {
+    const rows = [cookie({ name: "APISID" }), cookie({ name: "SAPISID" }), cookie({ name: "LSID", domain: "accounts.google.com" })];
+    for (const row of rows) {
+      delete (row as Partial<Cookie>).expires;
+    }
+    expect(secondaryBindingIsLive(rows)).toBe(true);
+  });
+
+  test("string numeric expiry is parsed as epoch seconds", () => {
+    const rows = [
+      cookie({ name: "APISID", expires: `${future}` as unknown as number }),
+      cookie({ name: "SAPISID", expires: `${future}` as unknown as number }),
+      cookie({ name: "LSID", domain: "accounts.google.com", expires: `${future}` as unknown as number }),
+    ];
+    expect(secondaryBindingIsLive(rows)).toBe(true);
+
+    const expiredStrings = rows.map((r) => ({ ...r, expires: `${past}` as unknown as number }));
+    expect(secondaryBindingIsLive(expiredStrings)).toBe(false);
+  });
+
+  test("malformed expiry does not count the row (pair without LSID fails)", () => {
+    const rows = [
+      cookie({ name: "APISID", expires: future }),
+      cookie({ name: "SAPISID", expires: future }),
+      cookie({ name: "LSID", domain: "accounts.google.com", expires: "not-a-date" as unknown as number }),
+    ];
+    expect(secondaryBindingIsLive(rows)).toBe(false);
+  });
+
+  test("non-numeric expires type does not count the row", () => {
+    const rows = [
+      cookie({ name: "APISID", expires: future }),
+      cookie({ name: "SAPISID", expires: future }),
+      cookie({ name: "LSID", domain: "accounts.google.com", expires: true as unknown as number }),
+    ];
+    expect(secondaryBindingIsLive(rows)).toBe(false);
+  });
+
+  test("empty-string expiry is malformed and does not count the row", () => {
+    const rows = [
+      cookie({ name: "APISID", expires: future }),
+      cookie({ name: "SAPISID", expires: future }),
+      cookie({ name: "LSID", domain: "accounts.google.com", expires: "" as unknown as number }),
+    ];
+    expect(secondaryBindingIsLive(rows)).toBe(false);
+  });
+});
