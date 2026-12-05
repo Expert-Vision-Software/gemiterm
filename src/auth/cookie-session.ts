@@ -5,7 +5,7 @@ import { AuthenticationError, LoginCancelledError, LoginTimeoutError, LoginUnrou
 import { getDefaultProfileName } from "../infrastructure/config.ts";
 import { validateProfileName } from "../infrastructure/validators.ts";
 import { isRunningElevated, ElevationError } from "../infrastructure/elevation.ts";
-import { CookieValidator, findRoutableCookieValue, isRoutableTo } from "./cookie-validation.ts";
+import { CookieValidator, findRoutableCookieValue, isRoutableTo, routableCookieRows } from "./cookie-validation.ts";
 import { CookieStore } from "./cookie-store.ts";
 import { RotationCooldown, type RotationCooldownSeam } from "./rotation-cooldown.ts";
 import { SessionKeepalive, type SessionKeepaliveOptions } from "./session-keepalive.ts";
@@ -15,13 +15,18 @@ import { SessionClassifier, type SessionProbeResult } from "./session-classifier
 export type { SessionProbeResult } from "./session-classifier.ts";
 import { BrowserRefresher, type RefresherDriver, type RotationResult } from "./browser-refresher.ts";
 import { RecoveryRung } from "./recovery.ts";
+import { RotationClient, attemptL1 } from "./rotation-client.ts";
 import { PlaywrightCliDriver, isBrowserClosedError } from "../services/playwright-cli-driver.ts";
 import {
   GEMINI_APP_URL,
+  OSID_COOKIE_NAME,
+  OSID_REQUIRED_DOMAIN,
   PSIDTS_COOKIE_NAME,
   PSID_COOKIE_NAME,
+  SECURE_OSID_COOKIE_NAME,
   filterToGeminiDomains,
 } from "./auth-constants.ts";
+import { hasRequiredOsid, secondaryBindingIsLive } from "./cookie-policy.ts";
 import { sleep } from "./timing.ts";
 import { spawnDetachedRefreshRunner } from "./refresh-runner.ts";
 import { makeRunnerLockObserver, type RunnerLockObserver } from "./refresh-runner-lock.ts";
@@ -46,6 +51,21 @@ export interface ArmedSession {
   cookies: Cookie[];
 }
 
+/**
+ * The wire surface handed to the gemini-web-sdk client (spec #38, ticket #41).
+ * `routableCookies` is EVERY jar row routable to the Gemini app URL — the same
+ * set `session-classifier.ts:buildCookieHeader` sends on its probe — because
+ * Google's 2026-11-20 change makes the app host 302 unless the full cookie set
+ * (host-only `OSID` included) is presented. `secure1psid`/`secure1psidts`
+ * remain the arming key: the cache and rotation waits compare the routable
+ * PSIDTS value (or null), not the full row set.
+ */
+export interface SdkCookieConfig {
+  secure1psid: string;
+  secure1psidts: string | null;
+  routableCookies: Cookie[];
+}
+
 export interface CaptureDriver {
   openHeaded(url: string, profile: string, session?: string): Promise<void>;
   cookieList(session: string): Promise<Cookie[]>;
@@ -57,6 +77,10 @@ export interface CookieSessionDeps {
   cookieStore: Pick<CookieStore, "load" | "getJarMtime" | "saveFullJar">;
   validator: Pick<CookieValidator, "validate">;
   refresher: Pick<BrowserRefresher, "rotatePsidts">;
+  // L1 (spec #38, ticket #45): the fast HTTP RotateCookies rung shared by
+  // manual refresh and the keepalive — the SAME instance the recovery rung
+  // holds, so the mtime floor and in-process claim see one rotation stream.
+  rotationClient: Pick<RotationClient, "rotate">;
   cooldown: RotationCooldownSeam;
   classifier: Pick<SessionClassifier, "classify" | "classifyDetailed">;
   recovery: Pick<RecoveryRung, "recover">;
@@ -82,10 +106,11 @@ function arm(cookies: Cookie[]): ArmedSession {
   };
 }
 
-export function toSdkCookieConfig(cookies: Cookie[]): { secure1psid: string; secure1psidts: string | null } {
+export function toSdkCookieConfig(cookies: Cookie[]): SdkCookieConfig {
   return {
     secure1psid: findRoutableCookieValue(cookies, PSID_COOKIE_NAME) ?? "",
     secure1psidts: findRoutableCookieValue(cookies, PSIDTS_COOKIE_NAME),
+    routableCookies: routableCookieRows(cookies),
   };
 }
 
@@ -118,6 +143,7 @@ export class CookieSession {
   createKeepalive(profile: string, options?: SessionKeepaliveOptions): SessionKeepalive {
     return new SessionKeepalive(profile, {
       cookieStore: this.deps.cookieStore,
+      rotationClient: this.deps.rotationClient,
       refresher: this.deps.refresher,
       cooldown: this.deps.cooldown,
       logger: new Logger("session-keepalive"),
@@ -233,6 +259,11 @@ export class CookieSession {
 
       const jar = await this.deps.driver.cookieListFromState(name);
       const payload = filterToGeminiDomains(jar);
+      // Single pre-save backstop (spec #38, ticket #44): the T3 validator
+      // already encodes the full post-Nov policy — tier-1 PSID/SID/OSID plus
+      // PSIDTS-unless-binding-live — so the gate above and this check share
+      // one rule set and there is deliberately no duplicate PSIDTS-specific
+      // rejection here. A throw leaves the pre-existing jar byte-for-byte.
       try {
         this.deps.validator.validate(payload);
       } catch (err) {
@@ -263,6 +294,11 @@ export class CookieSession {
     return await this.deps.classifier.classifyDetailed(profile);
   }
 
+  // L1-first manual refresh (spec #38, ticket #45, decision D1): the fast
+  // HTTP mint runs inside the unchanged cooldown gate; the browser engine is
+  // the fallback rung and fires only on the shared L1 failure set resolved
+  // by `attemptL1` (via `browserFallbackWorthy`). Guard shapes
+  // (rateLimited/inFlight) report "no rotation" without opening a browser.
   async refresh(profile: string): Promise<RotationResult> {
     if (!this.deps.cooldown.canRotate(profile)) {
       this.deps.logger.debug(
@@ -272,6 +308,34 @@ export class CookieSession {
     }
     const { cookies } = await this.deps.cookieStore.load(profile);
     const baseline = findRoutableCookieValue(cookies, PSIDTS_COOKIE_NAME);
+
+    const { l1, runBrowser } = await attemptL1(() => this.deps.rotationClient.rotate(profile), {
+      profile,
+      label: "Manual refresh",
+      onThrow: (err) => {
+        // The client's contract is never-throw; a contract violation degrades
+        // to "L1 failed" so the browser rung still gets its chance.
+        this.deps.logger.warn(
+          `Manual refresh L1 rung threw for profile '${profile}': ${err}; falling back to the browser rung`,
+        );
+      },
+    });
+
+    if (l1.rotated) {
+      this.deps.cooldown.record(profile);
+      this.deps.logger.info(
+        `Manual refresh for profile '${profile}': L1 RotateCookies minted fresh cookies; browser rung skipped`,
+      );
+      return { rotated: true };
+    }
+
+    if (!runBrowser) {
+      this.deps.logger.debug(
+        `Manual refresh for profile '${profile}': L1 rotation recently handled or in flight; no rotation performed`,
+      );
+      return { rotated: false };
+    }
+
     const result = await this.deps.refresher.rotatePsidts(profile, baseline);
     if (result.rotated) {
       this.deps.cooldown.record(profile);
@@ -378,27 +442,65 @@ export class CookieSession {
     return null;
   }
 
-private async waitForGate(session: string, timeoutMs: number): Promise<void> {
+  // The capture gate over the shared policy (spec #38, ticket #44 — reverses
+  // fix-7's accepted risk per notebooklm-py #2534). Accept when the observed
+  // browser rows hold every tier-1 requirement:
+  //   - a gemini-routable __Secure-1PSID (unchanged),
+  //   - host-only OSID on gemini.google.com (__Secure-OSID does not
+  //     substitute — decision #48), via the policy module's hasRequiredOsid,
+  //   - __Secure-1PSIDTS routable OR a live secondary binding among the rows
+  //     (Google sign-in frequently does not mint a .google.com PSIDTS; a
+  //     healthy binding-only capture must not hang for the full budget and
+  //     then fail).
+  // The poll sees raw browser rows (domains/expiries included), so the
+  // policy's row-aware predicates apply to them directly. Requirement
+  // decisions route through cookie-policy.ts so the gate and the validator
+  // backstop cannot drift apart.
+  //
+  // ONE gate function (review consolidation 2026-12-05): `ok` drives the
+  // accept decision and `missing` holds the requirement labels for the
+  // deadline guidance — previously two methods mirrored each other clause by
+  // clause and could drift.
+  private captureGate(cookies: Cookie[]): { ok: boolean; missing: string[] } {
+    const missing: string[] = [];
+    if (!cookies.some((c) => c.name === PSID_COOKIE_NAME && isRoutableTo(c, GEMINI_APP_URL))) {
+      missing.push(`a gemini-routable ${PSID_COOKIE_NAME}`);
+    }
+    if (!hasRequiredOsid(new Set(cookies.map((c) => c.name)), cookies)) {
+      missing.push(
+        `${OSID_COOKIE_NAME} scoped to ${OSID_REQUIRED_DOMAIN} ` +
+          `(${SECURE_OSID_COOKIE_NAME} does not substitute)`,
+      );
+    }
+    const psidtsRoutable = cookies.some(
+      (c) => c.name === PSIDTS_COOKIE_NAME && isRoutableTo(c, GEMINI_APP_URL),
+    );
+    if (!psidtsRoutable && !secondaryBindingIsLive(cookies)) {
+      missing.push(`${PSIDTS_COOKIE_NAME} (required unless the secondary binding is live)`);
+    }
+    return { ok: missing.length === 0, missing };
+  }
+
+  private async waitForGate(session: string, timeoutMs: number): Promise<void> {
     const deadline = Date.now() + timeoutMs;
-    let sawBothNamed = false;
     const observedScopes = new Set<string>();
+    let sawAuthCookie = false;
+    let lastObserved: Cookie[] | null = null;
     for (;;) {
       try {
         const cookies = await this.deps.driver.cookieList(session);
-        const hasRoutablePair =
-          cookies.some((c) => c.name === PSID_COOKIE_NAME && isRoutableTo(c, GEMINI_APP_URL)) &&
-          cookies.some((c) => c.name === PSIDTS_COOKIE_NAME && isRoutableTo(c, GEMINI_APP_URL));
-        if (hasRoutablePair) {
+        lastObserved = cookies;
+        if (this.captureGate(cookies).ok) {
           return;
         }
-        const hasPsid = cookies.some((c) => c.name === PSID_COOKIE_NAME);
-        const hasPsidts = cookies.some((c) => c.name === PSIDTS_COOKIE_NAME);
-        if (hasPsid && hasPsidts) {
-          sawBothNamed = true;
-          for (const c of cookies) {
-            if (c.name === PSID_COOKIE_NAME || c.name === PSIDTS_COOKIE_NAME) {
-              observedScopes.add(c.domain);
-            }
+        for (const c of cookies) {
+          if (
+            c.name === PSID_COOKIE_NAME ||
+            c.name === PSIDTS_COOKIE_NAME ||
+            c.name === OSID_COOKIE_NAME
+          ) {
+            sawAuthCookie = true;
+            observedScopes.add(c.domain);
           }
         }
       } catch (err) {
@@ -409,10 +511,13 @@ private async waitForGate(session: string, timeoutMs: number): Promise<void> {
         this.deps.logger.debug(`Gate poll failed: ${err}`);
       }
       if (Date.now() >= deadline) {
-        if (sawBothNamed) {
+        if (sawAuthCookie && lastObserved !== null) {
+          const missing = this.captureGate(lastObserved).missing.join("; ");
           const scopes = [...observedScopes].join(", ") || "(none)";
           throw new LoginUnroutableError(
-            `Authentication timed out without a gemini-routable __Secure-1PSID/TS — observed scopes: [${scopes}]. Re-run 'gemiterm auth' and complete sign-in on the gemini.google.com page.`,
+            `Authentication timed out without a capturable session — missing: ${missing || "(unspecified)"}. ` +
+              `Observed scopes: [${scopes}]. Reload the ${GEMINI_APP_URL} page in the login browser, ` +
+              `or re-run 'gemiterm auth' and complete sign-in.`,
           );
         }
         throw new LoginTimeoutError(timeoutMs);
@@ -448,6 +553,16 @@ private async waitForGate(session: string, timeoutMs: number): Promise<void> {
     }
     const hasSid = cookies.some((c) => c.name === PSID_COOKIE_NAME);
     console.log(chalk.dim(`   Has ${PSID_COOKIE_NAME}: ${hasSid ? "✅" : "❌"}`));
+    // Post-Nov capture surface (spec #38, ticket #44): report the app-host
+    // requirement and the PSIDTS waiver state alongside the PSID line.
+    const osidOk = hasRequiredOsid(new Set(cookies.map((c) => c.name)), cookies);
+    const bindingLive = secondaryBindingIsLive(cookies);
+    console.log(
+      chalk.dim(
+        `   ${OSID_COOKIE_NAME} @ ${OSID_REQUIRED_DOMAIN}: ${osidOk ? "✅" : "❌"} · ` +
+          `secondary binding ${bindingLive ? "live" : "incomplete/expired"}`,
+      ),
+    );
   }
 }
 
@@ -462,7 +577,7 @@ export interface CreateCookieSessionDeps {
   listProfiles: () => Promise<string[]>;
   spawnRefreshRunner?: (profile: string) => void | Promise<void>;
   createProbeClient: (
-    config: { secure1psid: string; secure1psidts: string | null },
+    config: SdkCookieConfig,
     profile: string,
   ) => ProbeClient | Promise<ProbeClient>;
 }
@@ -487,9 +602,12 @@ export function createCookieSession(deps: CreateCookieSessionDeps): CookieSessio
   });
 
   let session!: CookieSession;
+  const rotationClient = new RotationClient({ cookieStore, logger });
   const recovery = new RecoveryRung({
+    rotationClient,
     refresher,
     cookieStore,
+    classifier,
     logger,
     rearm: async (profile) => session.ensureSession(profile),
   });
@@ -498,6 +616,7 @@ export function createCookieSession(deps: CreateCookieSessionDeps): CookieSessio
     cookieStore,
     validator: new CookieValidator({ logger }),
     refresher,
+    rotationClient,
     cooldown: new RotationCooldown(),
     classifier,
     recovery,

@@ -1,4 +1,4 @@
-import type { ChatInfo, Message } from "../core/types.ts";
+import type { ChatInfo, Cookie, Message } from "../core/types.ts";
 import type { Logger } from "../infrastructure/logger.ts";
 import type { ChatMetadata } from "./chat-metadata-storage.ts";
 import { ChatMetadataStorage } from "./chat-metadata-storage.ts";
@@ -63,6 +63,14 @@ interface RawChatSession {
 export interface GeminiClientConfig {
   secure1psid: string;
   secure1psidts?: string | null;
+  /**
+   * Every jar row routable to the Gemini app URL (spec #38, ticket #41) — the
+   * same row set the session classifier's probe header sends. Since Google's
+   * 2026-11-20 change the app host requires the full cookie set (host-only
+   * `OSID` included); PSID(+PSIDTS) alone 302s to ServiceLogin. The SDK
+   * flattens these into one Cookie header per request.
+   */
+  routableCookies?: Cookie[];
 }
 
 export type ProfileCookieLoader = (profileName: string) => Promise<GeminiClientConfig>;
@@ -94,6 +102,12 @@ export class GeminiClientService {
     this.profileName = profileName;
     this.deps = (typeof _deps === "object" ? _deps : null) ?? getRealDeps();
     this.client = new this.deps.Gemini({ secure_1psid: config.secure1psid, timeout: 300_000, autoClose: false });
+    // Full gemini-routable wire surface (spec #38, ticket #41): the SDK sends
+    // one Cookie header per request built from this map, so every row routable
+    // to the app host must be present — not just PSID(+PSIDTS).
+    for (const row of config.routableCookies ?? []) {
+      this.client.cookies[row.name] = row.value;
+    }
     if (config.secure1psidts) {
       this.client.cookies["__Secure-1PSIDTS"] = config.secure1psidts;
     }
@@ -184,7 +198,7 @@ export class GeminiClientService {
     }
     const config = await this.profileCookieLoader(profileName);
     return new GeminiClientService(
-      { secure1psid: config.secure1psid, secure1psidts: config.secure1psidts },
+      config,
       this.logger,
       this.profileCookieLoader,
       profileName,

@@ -9,6 +9,7 @@ import { RotationCooldown } from "../../src/auth/rotation-cooldown.ts";
 import { SessionKeepalive } from "../../src/auth/session-keepalive.ts";
 import { GEMINI_APP_URL } from "../../src/auth/auth-constants.ts";
 import { SessionValidationError, LoginCancelledError, LoginTimeoutError, LoginUnroutableError } from "../../src/core/errors.ts";
+import { RotationRequestError } from "../../src/core/errors.ts";
 import { CookieValidator } from "../../src/auth/cookie-validation.ts";
 import { PlaywrightCliError } from "../../src/services/playwright-cli-driver.ts";
 
@@ -34,11 +35,18 @@ function cookie(name: string, value: string, domain = ".google.com", expires = M
   return { name, value, domain, path: "/", expires, httpOnly: true, secure: true, sameSite: "Lax" };
 }
 
-const GATE_JAR = [cookie("__Secure-1PSID", "psid"), cookie("__Secure-1PSIDTS", "ts")];
+// Tier-1-valid jars under the post-2026-11-20 policy (spec #38): PSID + SID +
+// host-only OSID @ gemini.google.com, PSIDTS present. The 2-cookie pre-#38
+// shape no longer arms (pinned below).
+const GATE_JAR = [
+  cookie("__Secure-1PSID", "psid"),
+  cookie("__Secure-1PSIDTS", "ts"),
+  cookie("SID", "sid"),
+  cookie("OSID", "osid", "gemini.google.com"),
+];
 
 const FULL_JAR = [
   ...GATE_JAR,
-  cookie("SID", "sid"),
   cookie("HSID", "hsid"),
   cookie("NID", "nid"),
   cookie("YT", "yt", ".youtube.com"),
@@ -88,6 +96,7 @@ function makeDeps(overrides: Record<string, unknown> = {}) {
     cookieStore: makeStore(GATE_JAR),
     validator: new CookieValidator({ logger: makeLogger() as never }),
     refresher: { rotatePsidts: mock(async () => ({ rotated: false })) },
+    rotationClient: { rotate: mock(async () => ({ rotated: false, ineligible: true })) },
     cooldown: new RotationCooldown(),
     classifier: {
       classify: mock(async () => "live" as const),
@@ -148,10 +157,12 @@ describe("CookieSession.ensureSession", () => {
     expect(deps.spawnRefreshRunner).toHaveBeenCalledTimes(1);
   });
 
-  test("legacy 2-cookie jar arms without error", async () => {
-    const deps = makeDeps({ cookieStore: makeStore(GATE_JAR) });
+  test("legacy pre-#38 2-cookie jar (no SID/OSID) now rejects with the typed validation error", async () => {
+    // Deliberate re-pin (spec #38, ticket #41): the historical 2-cookie jar
+    // armed under the old name-only contract; SID + OSID are tier-1 now.
+    const deps = makeDeps({ cookieStore: makeStore([cookie("__Secure-1PSID", "psid"), cookie("__Secure-1PSIDTS", "ts")]) });
     const session = makeSession(deps);
-    await expect(session.ensureSession("p")).resolves.toHaveProperty("secure_1psid", "psid");
+    await expect(session.ensureSession("p")).rejects.toBeInstanceOf(SessionValidationError);
   });
 
   test("invalid jar rejects with the typed validation error", async () => {
@@ -166,6 +177,8 @@ describe("CookieSession.ensureSession", () => {
       cookie("__Secure-1PSID", "yt-psid", ".youtube.com"),
       cookie("__Secure-1PSID", "g-psid", ".google.com"),
       cookie("__Secure-1PSIDTS", "g-ts", ".google.com"),
+      cookie("SID", "g-sid", ".google.com"),
+      cookie("OSID", "g-osid", "gemini.google.com"),
     ];
     const deps = makeDeps({ cookieStore: makeStore(multiScope) });
     const session = makeSession(deps);
@@ -178,19 +191,44 @@ describe("CookieSession.ensureSession", () => {
 });
 
 describe("toSdkCookieConfig", () => {
-  test("selects the cookie routable to gemini.google.com, not the youtube.com sibling", () => {
-    const jar = [
-      cookie("__Secure-1PSIDTS", "yt-ts", ".youtube.com"),
-      cookie("__Secure-1PSID", "yt-psid", ".youtube.com"),
-      cookie("__Secure-1PSID", "g-psid", ".google.com"),
-      cookie("__Secure-1PSIDTS", "g-ts", ".google.com"),
-    ];
-    expect(toSdkCookieConfig(jar)).toEqual({ secure1psid: "g-psid", secure1psidts: "g-ts" });
+  test("selects the routable PSID/PSIDTS and hands over the full routable row set", () => {
+    const ytTs = cookie("__Secure-1PSIDTS", "yt-ts", ".youtube.com");
+    const ytPsid = cookie("__Secure-1PSID", "yt-psid", ".youtube.com");
+    const gPsid = cookie("__Secure-1PSID", "g-psid", ".google.com");
+    const gTs = cookie("__Secure-1PSIDTS", "g-ts", ".google.com");
+    const gSid = cookie("SID", "g-sid", ".google.com");
+    const osid = cookie("OSID", "g-osid", "gemini.google.com");
+    const third = cookie("THIRD", "x", ".example.com");
+    const jar = [ytTs, ytPsid, gPsid, gTs, gSid, osid, third];
+
+    expect(toSdkCookieConfig(jar)).toEqual({
+      secure1psid: "g-psid",
+      secure1psidts: "g-ts",
+      // Every gemini-routable row in jar order — the classifier's header set —
+      // with the youtube-scoped and off-domain rows excluded.
+      routableCookies: [gPsid, gTs, gSid, osid],
+    });
   });
 
-  test("falls back to any name match when nothing is routable", () => {
+  test("falls back to any name match when nothing is routable; the routed row set is then empty", () => {
     const jar = [cookie("__Secure-1PSID", "x", ".example.com")];
-    expect(toSdkCookieConfig(jar)).toEqual({ secure1psid: "x", secure1psidts: null });
+    expect(toSdkCookieConfig(jar)).toEqual({
+      secure1psid: "x",
+      secure1psidts: null,
+      routableCookies: [],
+    });
+  });
+
+  test("PSIDTS-less binding-live jar wires the binding rows with a null psidts key", () => {
+    const jar = [
+      cookie("__Secure-1PSID", "p", ".google.com"),
+      cookie("SID", "s", ".google.com"),
+      cookie("OSID", "o", "gemini.google.com"),
+      cookie("LSID", "l", "accounts.google.com"),
+    ];
+    const config = toSdkCookieConfig(jar);
+    expect(config.secure1psidts).toBeNull();
+    expect(config.routableCookies.map((c) => c.name)).toEqual(["__Secure-1PSID", "SID", "OSID"]);
   });
 });
 
@@ -320,6 +358,160 @@ describe("CookieSession.captureLogin", () => {
   });
 });
 
+describe("CookieSession.captureLogin gate policy (spec #38, ticket #44)", () => {
+  // The gate observes RAW browser rows every poll (domains/expiries included),
+  // so the shared policy's OSID-domain check and binding-liveness check apply
+  // to the poll rows directly. Matrix (spec #38 / ticket #44):
+  //   accept ⇔ PSID routable ∧ OSID@gemini.google.com ∧ (PSIDTS routable ∨ binding live)
+  const live = Math.floor(Date.now() / 1000) + 365 * 24 * 60 * 60;
+  const expired = Math.floor(Date.now() / 1000) - 60 * 60;
+
+  // The #2534 shape: Google sign-in frequently does NOT mint a .google.com
+  // (or any-scope) PSIDTS. PSID routable + OSID@gemini + live secondary
+  // binding, no PSIDTS row anywhere. Mirrors fixtures'
+  // bindingOnlyNoPsidtsJar (SID included: the backstop requires it).
+  const bindingOnlyRows = (): Cookie[] => [
+    cookie("__Secure-1PSID", "psid"),
+    cookie("SID", "sid"),
+    cookie("OSID", "osid", "gemini.google.com"),
+    cookie("APISID", "apisid"),
+    cookie("SAPISID", "sapisid"),
+    cookie("LSID", "lsid", "accounts.google.com"),
+  ];
+
+  test("routable PSID + OSID + routable PSIDTS accepts (today's happy path unchanged)", async () => {
+    const driver = makeDriver(GATE_JAR, GATE_JAR);
+    const deps = makeDeps({ driver });
+    const session = makeSession(deps);
+
+    const result = await session.captureLogin("p");
+
+    expect(deps.cookieStore.saveFullJar).toHaveBeenCalledTimes(1);
+    expect(result.cookies.length).toBe(GATE_JAR.length);
+    expect(result.expiresAt).not.toBeNull();
+  });
+
+  test("no PSIDTS anywhere + live binding rows accepts and persists (#2534 shape)", async () => {
+    // fix-7 required a gemini-routable PSIDTS pair, so this healthy capture
+    // hung for the whole budget and then failed. The binding (OSID here)
+    // waives PSIDTS per the shared policy.
+    const driver = makeDriver(bindingOnlyRows(), bindingOnlyRows());
+    const deps = makeDeps({ driver });
+    const session = makeSession(deps);
+
+    const result = await session.captureLogin("p");
+
+    expect(deps.cookieStore.saveFullJar).toHaveBeenCalledTimes(1);
+    const [, saved] = deps.cookieStore.saveFullJar.mock.calls[0] as [string, Cookie[]];
+    expect(saved.map((c) => c.name)).toContain("__Secure-1PSID");
+    expect(saved.map((c) => c.name)).toContain("OSID");
+    expect(saved.some((c) => c.name.includes("PSIDTS"))).toBe(false);
+    expect(result.cookies.length).toBe(saved.length);
+    expect(result.expiresAt).toBeNull();
+    expect(logs.join("\n")).toContain("Authentication successful");
+  });
+
+  test("expired PSIDTS rows still accept while the binding is live (waiver is on liveness)", async () => {
+    const rows = [
+      cookie("__Secure-1PSID", "psid"),
+      cookie("__Secure-1PSIDTS", "ts", ".google.com", expired),
+      cookie("SID", "sid"),
+      cookie("OSID", "osid", "gemini.google.com"),
+      cookie("APISID", "apisid"),
+      cookie("SAPISID", "sapisid"),
+      cookie("LSID", "lsid", "accounts.google.com"),
+    ];
+    const driver = makeDriver(rows, rows);
+    const deps = makeDeps({ driver });
+    const session = makeSession(deps);
+
+    await session.captureLogin("p");
+
+    expect(deps.cookieStore.saveFullJar).toHaveBeenCalledTimes(1);
+  });
+
+  test("no OSID anywhere never satisfies the gate: OSID-naming guidance, nothing persisted", async () => {
+    // PSID/PSIDTS both gemini-routable, binding rows present — but bare
+    // host-only OSID is tier-1 (2026-11-20) and its absence cannot be waived.
+    const rows = [
+      cookie("__Secure-1PSID", "psid"),
+      cookie("__Secure-1PSIDTS", "ts"),
+      cookie("SID", "sid"),
+      cookie("APISID", "apisid"),
+      cookie("SAPISID", "sapisid"),
+      cookie("LSID", "lsid", "accounts.google.com"),
+    ];
+    const driver = makeDriver(rows, rows);
+    const deps = makeDeps({ driver, pollIntervalMs: 1 });
+    const session = makeSession(deps);
+
+    const err = await session.captureLogin("p", { timeoutMs: 40 }).then(
+      () => null,
+      (e: unknown) => e,
+    );
+
+    expect(err).toBeInstanceOf(LoginUnroutableError);
+    const message = (err as Error).message;
+    expect(message).toContain("OSID");
+    expect(message).toContain("gemini.google.com");
+    expect(message).toContain("gemiterm auth");
+    expect(driver.cookieListFromState).not.toHaveBeenCalled();
+    expect(deps.cookieStore.saveFullJar).not.toHaveBeenCalled();
+    expect(driver.closeSession).toHaveBeenCalledWith("p");
+  });
+
+  test("__Secure-OSID alone does not satisfy the OSID requirement (D2/#48)", async () => {
+    const rows = [cookie("__Secure-OSID", "so", "gemini.google.com")];
+    const driver = makeDriver(rows, rows);
+    const deps = makeDeps({ driver, pollIntervalMs: 1 });
+    const session = makeSession(deps);
+
+    await expect(session.captureLogin("p", { timeoutMs: 40 })).rejects.toBeInstanceOf(LoginTimeoutError);
+
+    expect(deps.cookieStore.saveFullJar).not.toHaveBeenCalled();
+  });
+
+  test("expired binding rows + no PSIDTS never satisfy the gate: PSIDTS-naming guidance", async () => {
+    // The PSIDTS waiver requires LIVE binding rows; expired ones do not count
+    // (policy row: PSIDTS required when binding incomplete or expired).
+    // Identity rows stay live so binding expiry is the only failure cause
+    // (mirrors fixtures' expiredBindingJar).
+    const rows = [
+      cookie("__Secure-1PSID", "psid"),
+      cookie("SID", "sid"),
+      cookie("OSID", "osid", "gemini.google.com", expired),
+      cookie("APISID", "apisid", ".google.com", expired),
+      cookie("SAPISID", "sapisid", ".google.com", expired),
+      cookie("LSID", "lsid", "accounts.google.com", expired),
+    ];
+    const driver = makeDriver(rows, rows);
+    const deps = makeDeps({ driver, pollIntervalMs: 1 });
+    const session = makeSession(deps);
+
+    const err = await session.captureLogin("p", { timeoutMs: 40 }).then(
+      () => null,
+      (e: unknown) => e,
+    );
+
+    expect(err).toBeInstanceOf(LoginUnroutableError);
+    const message = (err as Error).message;
+    expect(message).toContain("__Secure-1PSIDTS");
+    expect(message).toContain("binding");
+    expect(deps.cookieStore.saveFullJar).not.toHaveBeenCalled();
+  });
+
+  test("anonymous-only polls keep the typed LoginTimeoutError path", async () => {
+    const rows = [cookie("CONSENT", "yes")];
+    const driver = makeDriver(rows, rows);
+    const deps = makeDeps({ driver, pollIntervalMs: 1 });
+    const session = makeSession(deps);
+
+    await expect(session.captureLogin("p", { timeoutMs: 40 })).rejects.toBeInstanceOf(LoginTimeoutError);
+
+    expect(deps.cookieStore.saveFullJar).not.toHaveBeenCalled();
+  });
+});
+
 describe("CookieSession delegation", () => {
   test("probe delegates to the classifier", async () => {
     const deps = makeDeps({ classifier: { classify: mock(async () => "phantom" as const) } });
@@ -340,7 +532,7 @@ describe("CookieSession delegation", () => {
     expect(deps.classifier.classifyDetailed).toHaveBeenCalledWith("p");
   });
 
-  test("refresh uses the on-disk PSIDTS as baseline", async () => {
+  test("refresh falls back to the browser rung with the on-disk PSIDTS baseline when L1 fails", async () => {
     const rotatePsidts = mock(async (_p: string, baseline: string | null) => {
       expect(baseline).toBe("ts");
       return { rotated: true };
@@ -349,6 +541,56 @@ describe("CookieSession delegation", () => {
     const session = makeSession(deps);
     const result = await session.refresh("p");
     expect(result.rotated).toBe(true);
+    expect(deps.rotationClient.rotate).toHaveBeenCalledTimes(1);
+    expect(rotatePsidts).toHaveBeenCalledTimes(1);
+  });
+
+  test("refresh mints via L1 first; the browser rung is never touched and the cooldown records (decision D1)", async () => {
+    const rotatePsidts = mock(async () => ({ rotated: true }));
+    const deps = makeDeps({
+      refresher: { rotatePsidts },
+      rotationClient: { rotate: mock(async () => ({ rotated: true, minted: [] })) },
+    });
+    const session = makeSession(deps);
+
+    const result = await session.refresh("p");
+
+    expect(result.rotated).toBe(true);
+    expect(deps.rotationClient.rotate).toHaveBeenCalledTimes(1);
+    expect(rotatePsidts).not.toHaveBeenCalled();
+    // Cooldown recorded by the L1 mint: an immediate second refresh is suppressed.
+    const suppressed = await session.refresh("p");
+    expect(suppressed.rotated).toBe(false);
+    expect(deps.rotationClient.rotate).toHaveBeenCalledTimes(1);
+  });
+
+  test.each([
+    ["withheld", { rotated: false, withheld: true }],
+    ["definitive (401)", { rotated: false, definitive: true }],
+    ["error", { rotated: false, error: new RotationRequestError("POST failed") }],
+  ])("refresh falls back to the browser rung on L1 %s", async (_label, l1) => {
+    const rotatePsidts = mock(async () => ({ rotated: true }));
+    const deps = makeDeps({ refresher: { rotatePsidts }, rotationClient: { rotate: mock(async () => l1) } });
+    const session = makeSession(deps);
+
+    const result = await session.refresh("p");
+
+    expect(result.rotated).toBe(true);
+    expect(rotatePsidts).toHaveBeenCalledTimes(1);
+  });
+
+  test("refresh on an L1 rateLimited/inFlight guard resolves { rotated: false } without a browser", async () => {
+    const rotatePsidts = mock(async () => ({ rotated: true }));
+    const deps = makeDeps({
+      refresher: { rotatePsidts },
+      rotationClient: { rotate: mock(async () => ({ rotated: false, rateLimited: true })) },
+    });
+    const session = makeSession(deps);
+
+    const result = await session.refresh("p");
+
+    expect(result).toEqual({ rotated: false });
+    expect(rotatePsidts).not.toHaveBeenCalled();
   });
 
   test("activeProfiles keeps only live profiles", async () => {
@@ -386,7 +628,12 @@ describe("CookieSession delegation", () => {
 });
 
 describe("createCookieSession factory", () => {
-  test("wires real collaborators; probe path loads jar and delegates to the probe client", async () => {
+  test(
+    "wires real collaborators; probe path loads jar and delegates to the probe client",
+    // This test drives the classifier's default fetch against the live app
+    // host several times (~1MB pages); bun's 5s default per-test budget is
+    // too tight when upstream latency spikes (pre-existing flake, 2026-12-05).
+    async () => {
     const jar = [cookie("__Secure-1PSID", "psid"), cookie("__Secure-1PSIDTS", "ts")];
     const dir = join(TEST_DIR, "profiles", "facade-p");
     mkdirSync(dir, { recursive: true });
@@ -414,39 +661,46 @@ describe("createCookieSession factory", () => {
     expect(await session.findProfileForConversation("c1")).toBe("facade-p");
     expect(await session.findProfileForConversation("missing")).toBeNull();
     expect(listChats).toHaveBeenCalled();
-  });
+    },
+    30_000,
+  );
 });
 
-describe("CookieSession.createKeepalive (fix-3b)", () => {
-  test("factory wires the facade's collaborators and the shared cooldown (both directions)", async () => {
+describe("CookieSession.createKeepalive (fix-3b, L1-first)", () => {
+  test("factory wires the facade's shared rotation client, browser refresher, and cooldown (both directions)", async () => {
     const rotatePsidts = mock(async () => ({ rotated: true }));
-    const deps = makeDeps({ refresher: { rotatePsidts } });
+    const deps = makeDeps({
+      refresher: { rotatePsidts },
+      rotationClient: { rotate: mock(async () => ({ rotated: true, minted: [] })) },
+    });
     const session = makeSession(deps);
 
     const keepalive = session.createKeepalive("p");
     expect(typeof keepalive.start).toBe("function");
     expect(typeof keepalive.stop).toBe("function");
 
+    // The keepalive tick drives the SAME rotation client the facade's
+    // refresh() uses (shared instance), and never the browser rung on a mint.
     await keepalive.tick();
-    expect(rotatePsidts).toHaveBeenCalledTimes(1);
+    expect(deps.rotationClient.rotate).toHaveBeenCalledTimes(1);
+    expect(rotatePsidts).not.toHaveBeenCalled();
 
+    // The keepalive's mint records the shared cooldown → manual refresh is suppressed.
     const suppressed = await session.refresh("p");
     expect(suppressed.rotated).toBe(false);
-    expect(rotatePsidts).toHaveBeenCalledTimes(1);
-
-    const freshKeepalive = session.createKeepalive("p");
-    await freshKeepalive.tick();
-    expect(rotatePsidts).toHaveBeenCalledTimes(1);
+    expect(deps.rotationClient.rotate).toHaveBeenCalledTimes(1);
+    expect(rotatePsidts).not.toHaveBeenCalled();
   });
 });
 
 describe("shared rotation floor (fix-3b)", () => {
-  test("manual refresh 30s after a keepalive rotation resolves { rotated: false } without touching the refresher", async () => {
+  test("manual refresh 30s after a keepalive rotation resolves { rotated: false } without touching either rung", async () => {
     let time = 0;
     const rotatePsidts = mock(async () => ({ rotated: true }));
     const logger = makeLogger();
     const deps = makeDeps({
       refresher: { rotatePsidts },
+      rotationClient: { rotate: mock(async () => ({ rotated: true, minted: [] })) },
       cooldown: new RotationCooldown({ now: () => time }),
       logger,
     });
@@ -454,6 +708,7 @@ describe("shared rotation floor (fix-3b)", () => {
 
     const keepalive = new SessionKeepalive("p", {
       cookieStore: deps.cookieStore,
+      rotationClient: deps.rotationClient,
       refresher: deps.refresher,
       cooldown: deps.cooldown,
       logger,
@@ -461,23 +716,25 @@ describe("shared rotation floor (fix-3b)", () => {
       setInterval: () => ({ unref: () => {} }),
     });
     await keepalive.tick();
-    expect(rotatePsidts).toHaveBeenCalledTimes(1);
+    expect(deps.rotationClient.rotate).toHaveBeenCalledTimes(1);
 
     time += 30_000;
     const result = await session.refresh("p");
 
     expect(result).toEqual({ rotated: false });
-    expect(rotatePsidts).toHaveBeenCalledTimes(1);
+    expect(deps.rotationClient.rotate).toHaveBeenCalledTimes(1);
+    expect(rotatePsidts).toHaveBeenCalledTimes(0);
     const debugMessages = logger.debug.mock.calls.map((c) => String(c[0])).join("\n");
     expect(debugMessages).toContain("suppressed");
   });
 
-  test("keepalive tick 30s after a manual rotation skips the browser and reschedules", async () => {
+  test("keepalive tick 30s after a manual rotation skips both rungs and reschedules", async () => {
     let time = 0;
     const rotatePsidts = mock(async () => ({ rotated: true }));
     const logger = makeLogger();
     const deps = makeDeps({
       refresher: { rotatePsidts },
+      rotationClient: { rotate: mock(async () => ({ rotated: true, minted: [] })) },
       cooldown: new RotationCooldown({ now: () => time }),
       logger,
     });
@@ -485,10 +742,12 @@ describe("shared rotation floor (fix-3b)", () => {
 
     const result = await session.refresh("p");
     expect(result.rotated).toBe(true);
-    expect(rotatePsidts).toHaveBeenCalledTimes(1);
+    expect(deps.rotationClient.rotate).toHaveBeenCalledTimes(1);
+    expect(rotatePsidts).not.toHaveBeenCalled();
 
     const keepalive = new SessionKeepalive("p", {
       cookieStore: deps.cookieStore,
+      rotationClient: deps.rotationClient,
       refresher: deps.refresher,
       cooldown: deps.cooldown,
       logger,
@@ -498,16 +757,16 @@ describe("shared rotation floor (fix-3b)", () => {
     time += 30_000;
     await keepalive.tick();
 
-    expect(rotatePsidts).toHaveBeenCalledTimes(1);
+    expect(deps.rotationClient.rotate).toHaveBeenCalledTimes(1);
+    expect(rotatePsidts).not.toHaveBeenCalled();
     const debugMessages = logger.debug.mock.calls.map((c) => String(c[0])).join("\n");
     expect(debugMessages).toContain("suppressed");
   });
 
-  test("manual refresh after the floor window expires rotates normally", async () => {
+  test("manual refresh after the floor window expires rotates normally (L1 again)", async () => {
     let time = 0;
-    const rotatePsidts = mock(async () => ({ rotated: true }));
     const deps = makeDeps({
-      refresher: { rotatePsidts },
+      rotationClient: { rotate: mock(async () => ({ rotated: true, minted: [] })) },
       cooldown: new RotationCooldown({ now: () => time }),
     });
     const session = makeSession(deps);
@@ -517,6 +776,7 @@ describe("shared rotation floor (fix-3b)", () => {
     const result = await session.refresh("p");
 
     expect(result.rotated).toBe(true);
-    expect(rotatePsidts).toHaveBeenCalledTimes(2);
+    expect(deps.rotationClient.rotate).toHaveBeenCalledTimes(2);
+    expect(deps.refresher.rotatePsidts).not.toHaveBeenCalled();
   });
 });

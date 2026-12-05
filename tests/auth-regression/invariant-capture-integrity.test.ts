@@ -10,7 +10,13 @@ import { RotationCooldown } from "../../src/auth/rotation-cooldown.ts";
 import { RecoveryRung } from "../../src/auth/recovery.ts";
 import { PlaywrightCliError } from "../../src/services/playwright-cli-driver.ts";
 import { LoginCancelledError, LoginTimeoutError, LoginUnroutableError } from "../../src/core/errors.ts";
-import { freshFullJar, trimmedFourCookieJar } from "./fixtures.ts";
+import {
+  postNovFullJar,
+  trimmedFourCookieJar,
+  bindingOnlyNoPsidtsJar,
+  noOsidJar,
+  expiredBindingJar,
+} from "./fixtures.ts";
 import {
   TEST_DIR,
   setupIsolation,
@@ -44,7 +50,7 @@ function cookie(name: string, value: string, domain = ".google.com"): Cookie {
 
 describe("auth-regression: full-jar capture integrity", () => {
   test("capture persists every offered cookie; no name-subset filter can reduce it", async () => {
-    const fullJar = freshFullJar();
+    const fullJar = postNovFullJar();
     const persisted: Cookie[][] = [];
     const cookieStore = new CookieStore();
     const originalSave = cookieStore.saveFullJar.bind(cookieStore);
@@ -66,26 +72,37 @@ describe("auth-regression: full-jar capture integrity", () => {
     expect(disk.length).toBe(fullJar.length);
   });
 
-  test("trimmed 4-cookie jar is captured as-is (historical artifact)", async () => {
-    const trimmedJar = trimmedFourCookieJar();
-    const deps = makeSessionDeps({ driver: makeDriver(trimmedJar) });
-    await makeSession(deps).captureLogin("test-profile");
+  test("trimmed 4-cookie jar (pre-#38 artifact) never satisfies the gate; nothing persists", async () => {
+    // Deliberate re-pin (spec #38, ticket #44): the historical artifact shape
+    // (PSID/PSIDTS only, no SID/OSID) has a gemini-routable PSID/PSIDTS pair,
+    // so under fix-7 it passed the gate and died at the pre-save backstop.
+    // Post-Nov tier-1 makes OSID a gate requirement, so the GATE itself now
+    // rejects it — state-save is never read, the capture fails as
+    // LoginUnroutableError (with the OSID-naming guidance), and the
+    // pre-existing jar stays byte-for-byte. The backstop keeps its own pin
+    // in the routable-gate/unroutable-state test below.
+    const cookieStore = new CookieStore();
+    await cookieStore.saveFullJar("test-profile", postNovFullJar());
+    const bytesBefore = readFileSync(jarPath("test-profile"), "utf-8");
 
-    const disk = JSON.parse(readFileSync(jarPath("test-profile"), "utf-8")).cookies as Cookie[];
-    expect(disk.length).toBe(4);
-    for (const c of disk) {
-      expect(["__Secure-1PSID", "__Secure-1PSIDTS"]).toContain(c.name);
-      expect([".google.com", ".youtube.com"]).toContain(c.domain);
-    }
+    const trimmedJar = trimmedFourCookieJar();
+    const driver = makeDriver(trimmedJar);
+    const deps = makeSessionDeps({ cookieStore, driver });
+    await expect(makeSession(deps).captureLogin("test-profile", { timeoutMs: 50 })).rejects.toBeInstanceOf(
+      LoginUnroutableError,
+    );
+
+    expect(driver.cookieListFromState).not.toHaveBeenCalled();
+    expect(readFileSync(jarPath("test-profile"), "utf-8")).toBe(bytesBefore);
   });
 });
 
 describe("auth-regression: PSIDTS rotation propagation", () => {
   test("facade refresh() propagates the rotated PSIDTS value to disk", async () => {
     const cookieStore = new CookieStore();
-    await cookieStore.saveFullJar("test-profile", freshFullJar());
+    await cookieStore.saveFullJar("test-profile", postNovFullJar());
     const rotatedValue = `rotated-psidts-${Date.now()}`;
-    const refresher = persistingRefresher(cookieStore, () => withPsidts(freshFullJar(), rotatedValue));
+    const refresher = persistingRefresher(cookieStore, () => withPsidts(postNovFullJar(), rotatedValue));
 
     const deps = makeSessionDeps({ cookieStore, refresher, cooldown: new RotationCooldown() });
     const result = await makeSession(deps).refresh("test-profile");
@@ -96,14 +113,20 @@ describe("auth-regression: PSIDTS rotation propagation", () => {
 
   test("recovery rung propagates the refreshed PSIDTS value to disk", async () => {
     const cookieStore = new CookieStore();
-    await cookieStore.saveFullJar("test-profile", freshFullJar());
+    await cookieStore.saveFullJar("test-profile", postNovFullJar());
     const recoveredValue = `recovered-psidts-${Date.now()}`;
-    const refresher = persistingRefresher(cookieStore, () => withPsidts(freshFullJar(), recoveredValue));
+    const refresher = persistingRefresher(cookieStore, () => withPsidts(postNovFullJar(), recoveredValue));
 
-    // Real RecoveryRung; fakes only at the refresher seam (design.md D1).
+    // Real RecoveryRung; fakes only at the L1/refresher seams (design.md D1).
+    // L1 yields no mint (ineligible) so the ladder reaches the L3 browser
+    // rung whose on-disk propagation this test pins; the classifier must
+    // never run because L3 mints.
+    const classify = mock(async () => "dead" as const);
     const recovery = new RecoveryRung({
+      rotationClient: { rotate: mock(async () => ({ rotated: false, ineligible: true })) },
       refresher,
       cookieStore,
+      classifier: { classify },
       rearm: async (profile) => {
         const { cookies } = await cookieStore.load(profile);
         return { secure_1psid: "psid", secure_1psidts: psidtsValue(cookies) ?? null, cookies };
@@ -113,6 +136,7 @@ describe("auth-regression: PSIDTS rotation propagation", () => {
 
     const armed = await recovery.recover("test-profile");
     expect(armed.secure_1psidts).toBe(recoveredValue);
+    expect(classify).not.toHaveBeenCalled();
     expect(psidtsValue(JSON.parse(readFileSync(jarPath("test-profile"), "utf-8")).cookies)).toBe(recoveredValue);
   });
 });
@@ -143,7 +167,7 @@ describe("auth-regression: signed-out capture safety", () => {
 
   test("pre-existing jar is byte-unchanged on signed-out capture attempt", async () => {
     const cookieStore = new CookieStore();
-    await cookieStore.saveFullJar("test-profile", freshFullJar());
+    await cookieStore.saveFullJar("test-profile", postNovFullJar());
     const bytesBefore = readFileSync(jarPath("test-profile"), "utf-8");
 
     const deps = makeSessionDeps({ cookieStore, driver: makeDriver(anonymousJar()) });
@@ -156,7 +180,7 @@ describe("auth-regression: signed-out capture safety", () => {
 describe("auth-regression: capture cancellation on browser close", () => {
   test("browser closed mid-poll preserves on-disk jar byte-for-byte and persists nothing", async () => {
     const cookieStore = new CookieStore();
-    await cookieStore.saveFullJar("test-profile", freshFullJar());
+    await cookieStore.saveFullJar("test-profile", postNovFullJar());
     const bytesBefore = readFileSync(jarPath("test-profile"), "utf-8");
 
     const driver = makeDriver([]);
@@ -186,7 +210,7 @@ describe("auth-regression: capture gate routability (fix-7)", () => {
 
   test("youtube-scoped PSID/PSIDTS never satisfies the gate; existing jar byte-preserved", async () => {
     const cookieStore = new CookieStore();
-    await cookieStore.saveFullJar("test-profile", freshFullJar());
+    await cookieStore.saveFullJar("test-profile", postNovFullJar());
     const bytesBefore = readFileSync(jarPath("test-profile"), "utf-8");
 
     const driver = makeDriver(youtubeOnlyNamed());
@@ -203,13 +227,13 @@ describe("auth-regression: capture gate routability (fix-7)", () => {
 
   test("backstop: gate passes but state-save payload is unroutable; no persist; existing jar byte-preserved", async () => {
     const cookieStore = new CookieStore();
-    await cookieStore.saveFullJar("test-profile", freshFullJar());
+    await cookieStore.saveFullJar("test-profile", postNovFullJar());
     const bytesBefore = readFileSync(jarPath("test-profile"), "utf-8");
 
     // Gate sees a routable pair (gemini.google.com scope). state-save snapshot
     // comes back with only .youtube.com-scoped PSID/PSIDTS — the same shape the
     // gate (today) accepts, but the validator hard-rejects.
-    const routableForGate = freshFullJar();
+    const routableForGate = postNovFullJar();
     const stateOnlyYoutube = youtubeOnlyNamed();
 
     const driver = makeDriver(routableForGate, stateOnlyYoutube);
@@ -226,9 +250,10 @@ describe("auth-regression: capture gate routability (fix-7)", () => {
 
   test("name-absent timeout: never saw PSID/PSIDTS → LoginTimeoutError (not unroutable)", async () => {
     // Confirms the deadline-error selection: never-saw-names stays the typed
-    // timeout error; only saw-names-but-unroutable becomes LoginUnroutableError.
+    // timeout error; only saw-auth-cookie-but-gate-unsatisfied becomes
+    // LoginUnroutableError (saw-any-of PSID/PSIDTS/OSID, ticket #44).
     const cookieStore = new CookieStore();
-    await cookieStore.saveFullJar("test-profile", freshFullJar());
+    await cookieStore.saveFullJar("test-profile", postNovFullJar());
     const bytesBefore = readFileSync(jarPath("test-profile"), "utf-8");
 
     const driver = makeDriver([cookie("SID", "s")]);
@@ -239,5 +264,100 @@ describe("auth-regression: capture gate routability (fix-7)", () => {
 
     expect(driver.cookieListFromState).not.toHaveBeenCalled();
     expect(readFileSync(jarPath("test-profile"), "utf-8")).toBe(bytesBefore);
+  });
+});
+
+describe("auth-regression: capture gate policy alignment (spec #38, ticket #44 — reverses fix-7)", () => {
+  // fix-7 (2026-08-18) accepted the risk that the gate demands a
+  // gemini-routable PSID/PSIDTS pair. notebooklm-py #2534 showed Google
+  // sign-in frequently does NOT mint a .google.com PSIDTS, so healthy
+  // captures hung for the full budget and then failed. The gate now runs the
+  // shared policy over the observed browser rows: accept ⇔ PSID routable ∧
+  // OSID@gemini.google.com ∧ (PSIDTS routable ∨ secondary binding live).
+  // T2 fixtures double as the observed-row shapes: the rows carry real
+  // domains/expiries, exactly what the gate polls.
+
+  test("binding-only capture (no PSIDTS anywhere) satisfies the gate, passes the backstop, and persists the full jar", async () => {
+    // The observed rows ARE the state-save payload here (makeDriver offers
+    // the same rows to both), so this drives gate → backstop → saveFullJar
+    // end to end on ablation row 2's shape. bindingOnlyNoPsidtsJar fits the
+    // capture path as-is (domains all pass the domain-only filter, expiries
+    // far future), so no capture-specific fixture variant was needed.
+    const cookieStore = new CookieStore();
+    const jar = bindingOnlyNoPsidtsJar();
+    const driver = makeDriver(jar);
+    const deps = makeSessionDeps({ cookieStore, driver });
+
+    await makeSession(deps).captureLogin("test-profile");
+
+    expect(driver.cookieListFromState).toHaveBeenCalledTimes(1);
+    const disk = JSON.parse(readFileSync(jarPath("test-profile"), "utf-8")).cookies as Cookie[];
+    expect(disk.length).toBe(jar.length);
+    expect(disk.some((c) => c.name.includes("PSIDTS"))).toBe(false);
+    expect(disk.some((c) => c.name === "OSID" && c.domain === "gemini.google.com")).toBe(true);
+    expect(disk.some((c) => c.name === "LSID" && c.domain === "accounts.google.com")).toBe(true);
+  });
+
+  test("OSID-less observed rows never satisfy the gate; OSID-naming guidance; jar byte-preserved", async () => {
+    const cookieStore = new CookieStore();
+    await cookieStore.saveFullJar("test-profile", postNovFullJar());
+    const bytesBefore = readFileSync(jarPath("test-profile"), "utf-8");
+
+    const driver = makeDriver(noOsidJar());
+    const deps = makeSessionDeps({ cookieStore, driver });
+
+    const err = await makeSession(deps).captureLogin("test-profile", { timeoutMs: 50 }).then(
+      () => null,
+      (e: unknown) => e,
+    );
+
+    expect(err).toBeInstanceOf(LoginUnroutableError);
+    const message = (err as Error).message;
+    expect(message).toContain("OSID");
+    expect(message).toContain("gemini.google.com");
+    expect(message).toContain("gemiterm auth");
+    expect(driver.cookieListFromState).not.toHaveBeenCalled();
+    expect(readFileSync(jarPath("test-profile"), "utf-8")).toBe(bytesBefore);
+  });
+
+  test("__Secure-OSID substitution never satisfies the OSID requirement (D2/#48)", async () => {
+    const cookieStore = new CookieStore();
+    await cookieStore.saveFullJar("test-profile", postNovFullJar());
+    const bytesBefore = readFileSync(jarPath("test-profile"), "utf-8");
+
+    // Full jar otherwise: PSID/PSIDTS gemini-routable, binding live — only
+    // the bare OSID row is replaced by __Secure-OSID. The gate must not pass.
+    const rows = postNovFullJar()
+      .filter((c) => c.name !== "OSID")
+      .concat([cookie("__Secure-OSID", "secure-osid", "gemini.google.com")]);
+    const driver = makeDriver(rows);
+    const deps = makeSessionDeps({ cookieStore, driver });
+
+    const err = await makeSession(deps).captureLogin("test-profile", { timeoutMs: 50 }).then(
+      () => null,
+      (e: unknown) => e,
+    );
+
+    expect(err).toBeInstanceOf(LoginUnroutableError);
+    expect((err as Error).message).toContain("__Secure-OSID");
+    expect(driver.cookieListFromState).not.toHaveBeenCalled();
+    expect(readFileSync(jarPath("test-profile"), "utf-8")).toBe(bytesBefore);
+  });
+
+  test("expired binding rows without PSIDTS never satisfy the gate; nothing persists", async () => {
+    const driver = makeDriver(expiredBindingJar());
+    const deps = makeSessionDeps({ cookieStore: new CookieStore(), driver });
+
+    const err = await makeSession(deps).captureLogin("test-profile", { timeoutMs: 50 }).then(
+      () => null,
+      (e: unknown) => e,
+    );
+
+    expect(err).toBeInstanceOf(LoginUnroutableError);
+    const message = (err as Error).message;
+    expect(message).toContain("__Secure-1PSIDTS");
+    expect(message).toContain("binding");
+    expect(driver.cookieListFromState).not.toHaveBeenCalled();
+    expect(await new CookieStore().getJarMtime("test-profile")).toBeNull();
   });
 });

@@ -1,13 +1,17 @@
 # Auth & cookie lifecycle — design notes and field findings
 
-**Last Updated:** 2026-08-18
+**Last Updated:** 2026-12-05
 
 > **Status:** design notes and field findings for GemiTerm's auth stack, and the
 > design target for the planned `CookieSession` deep-module replacement (see
 > [§11](#11--relationship-to-current-code--openspec)). The empirical sections
 > (§2.6, §3.3, §4.3, §5, §6) are **[VALIDATED]** by the 2026-08-15 ablation
 > study — raw-wire probing with zero gemiterm auth code, 3× deterministic
-> replication ([docs/cookie-ablation-findings.md](cookie-ablation-findings.md)).
+> replication ([docs/cookie-ablation-findings.md](cookie-ablation-findings.md)) —
+> and re-validated live 2026-12-05 after Google's 2026-11-20 auth change
+> (§2.1 update, §3.3 update, §4.1, §5.1, §5.3 update; the 2026-08-15 records
+> stay as dated history). The post-Nov gating rule's executable authority is
+> `src/auth/cookie-policy.ts` ([§8](#8--validation-gating-and-the-status-probe-current)).
 > Everything else is design intent; every ladder rung and mechanism is marked
 > **[CURRENT]** / **[PLANNED]** / **[FUTURE]**. Structurally modeled on
 > [teng-lin/notebooklm-py — auth-cookie-lifecycle.md](https://github.com/teng-lin/notebooklm-py/blob/main/docs/auth-cookie-lifecycle.md);
@@ -44,29 +48,46 @@ not a capture defect.** Sessions idle for ~1–2 h decay into PHANTOM (init
 works, `listChats` returns 0), later into DEAD (init serves signed-out HTML).
 Root cause proven 2026-08-15: **server-side `__Secure-1PSIDTS` supersession
 under zero rotation.** The historical trimmed 4-cookie jar — long blamed —
-works fine when fresh. The ablation also proved, on this account:
+works fine when fresh. The 2026-08-15 ablation also proved, on that study's
+account (`dhb-zeek`):
 
-1. **`__Secure-1PSIDTS` is the only individually-required cookie** for the init
+1. **`__Secure-1PSIDTS` was the only individually-required cookie** for the init
    GET and the `MaZiqc` listChats RPC. Dropping any other single cookie (22
    drop-1 variants, including `SID` and `__Secure-1PSID`) leaves full function.
-2. **HTTP `RotateCookies` never mints `__Secure-1PSIDTS` on our account**
-   (4/4 attempts: fresh, stale, sentinel-stripped, live). The endpoint works
-   (200, `hfcr=600`, SIDCC-family minted) but withholds the one cookie that
-   matters. Matches notebooklm's "silent failure" canary.
+   *(2026-08-15 record — superseded by Google's 2026-11-20 change, update
+   below.)*
+2. **HTTP `RotateCookies` did not mint `__Secure-1PSIDTS` on the ablation
+   account** (4/4 attempts: fresh, stale, sentinel-stripped, live). The
+   endpoint works (200, `hfcr=600`, SIDCC-family minted) but withheld the one
+   cookie that matters. Matches notebooklm's "silent failure" canary.
+   *(Account-dependent: the same POST minted a full PSIDTS set on profile
+   `evs-diegohb`, 2026-12-05 — §5.3 update.)*
 3. **A page load on the persistent Chromium profile rotates PSIDTS via
    Google's own page JS and resurrected a 9-hour DEAD session** — validated
-   end-to-end. Browser-backed refresh (L3) is the primary engine; HTTP
-   rotation (L1) is a cheap, harmless supplement.
+   end-to-end.
+
+**Update — Google's 2026-11-20 change (live-ablated 2026-12-05 on profile
+`evs-diegohb`; §2.1, §3.3):** gemini.google.com now **requires host-only
+`OSID`** (name `OSID`, domain `gemini.google.com`) — an OSID-less jar gets
+302'd to `accounts.google.com/ServiceLogin`. `__Secure-OSID` is optional and
+does not substitute. Conversely, `__Secure-1PSIDTS` is **optional while the
+secondary binding** (`OSID`, or `APISID`+`SAPISID` together with bare `LSID`)
+**is complete and unexpired** — a jar with zero PSIDTS rows still probes 200
+with `SNlM0e`. The recovery ladder and the validation gate now implement this
+rule (`src/auth/cookie-policy.ts`, [§8](#8--validation-gating-and-the-status-probe-current)).
 
 The recovery ladder runs cheapest-to-heaviest — L1 HTTP `RotateCookies` POST
-**[PLANNED]**, L2 background keepalive **[PLANNED]**, L3 browser-backed refresh
-**[VALIDATED, primary]**, L4 master-token re-mint **[FUTURE]**, L5
+**[CURRENT — first rung at every trigger site]**, L2 background keepalive
+**[PLANNED]**, L3 browser-backed refresh **[VALIDATED — fallback behind L1,
+still the resurrect engine]**, L4 master-token re-mint **[FUTURE]**, L5
 `GEMITERM_REFRESH_CMD` external hook **[PLANNED]**, L6 manual `gemiterm login`
 **[CURRENT]**, L7 OS-scheduled refresh **[PLANNED]** (detail in
-[§4](#4--the-recovery-ladder)). Validation is two-tier: `__Secure-1PSIDTS`
-present **and routable** plus `__Secure-1PSID` present (raise/warn), companion
-set (warn only); capture is always the full jar — capture policy is never
-informed by the ablation.
+[§4](#4--the-recovery-ladder)). Validation follows the post-Nov policy rule
+([§8](#8--validation-gating-and-the-status-probe-current)): tier-1 raise on
+missing `__Secure-1PSID` / `SID` / host-only `OSID`, and on missing-or-unroutable
+`__Secure-1PSIDTS` **only while the secondary binding is not live**; the SDK
+wire surface is the full routable cookie header; capture is always the full
+jar — capture policy is never informed by the ablation.
 
 ---
 
@@ -168,12 +189,28 @@ Grouped by family:
 | Identity-service | `LSID`, `__Host-1PLSID`, `__Host-3PLSID`, `__Host-GAPS` | `accounts.google.com` cookies; `__Host-GAPS` is anti-takeover binding | Long-lived |
 | Misc | `NID`, `OTZ`, `COMPASS`, `SMSV`, `ACCOUNT_CHOOSER`, `_ga*` | Ambient / analytics / chooser state | Varies |
 
-**No `OSID` in Gemini's jar.** Notebooklm's tier-2 secondary binding anchors
+**No `OSID` in Gemini's jar** *(2026-08-15 record — superseded 2026-11-20,
+see the update below)*. Notebooklm's tier-2 secondary binding anchors
 on `OSID` (their §3.3); Gemini's equivalent branch, if any, runs through the
 `APISID`+`SAPISID`+`LSID` triple — but note the ablation
-([§3.3](#33-empirical-cookie-requirements-validated-2026-08-15)) found even
+([§3.3](#33-empirical-cookie-requirements-validated-2026-08-15--updated-2026-12-05)) found even
 that triple is not required for the surfaces tested. Different app, different
 accept-rule.
+
+**Update 2026-11-20 / 2026-12-05 — host-only `OSID` is now REQUIRED.**
+Google's 2026-11-20 change made `gemini.google.com` reject OSID-less jars: the
+init GET answers **302 → `accounts.google.com/ServiceLogin`**. Post-change
+live jars carry BOTH `OSID` and `__Secure-OSID`, host-scoped to
+`gemini.google.com`; the 2026-12-05 live ablation
+([§3.3 update](#33-empirical-cookie-requirements-validated-2026-08-15--updated-2026-12-05))
+pinned the exact requirement: **bare host-only `OSID` — name `OSID`, domain
+`gemini.google.com` — is required; `__Secure-OSID` is optional and does not
+substitute.** Ecosystem-confirmed (gemini2api ≥ 1.6.53, gemini-web2api-go
+≥ 4.31.1). gemiterm enforces the row/domain rule in tier-1 validation via
+`src/auth/cookie-policy.ts:hasRequiredOsid` ([§8](#8--validation-gating-and-the-status-probe-current)).
+The table above describes the pre-change jar; the live post-change jar
+(2026-12-05: 41 cookies, `evs-diegohb`) adds the host-only OSID pair on top of
+the same families.
 
 ### 2.2 How rotation works (and why the SDK never does it)
 
@@ -296,10 +333,10 @@ saves, `(name, domain, path)` identity, atomic writes, cross-process locking.
 Their #361 ("stale in-memory clobbers fresh disk") is in the same SDK family
 as ours and is the reason CAS is non-negotiable.
 
-### 3.3 Empirical cookie requirements **[VALIDATED 2026-08-15]**
+### 3.3 Empirical cookie requirements **[VALIDATED 2026-08-15 · UPDATED 2026-12-05]**
 
-Which cookies does Google *actually* require? This backs the planned two-tier
-validation gate ([§8](#8--validation-gating-and-the-status-probe-planned)).
+Which cookies does Google *actually* require? This backs the validation gate
+([§8](#8--validation-gating-and-the-status-probe-current)).
 
 **Method.** A raw-`fetch` harness (Bun, Windows) replicating the
 `gemini-web-sdk@2.2.0` wire — verified by live probing, not by trusting the
@@ -336,8 +373,10 @@ Prototype 2 — dormancy, rotate-recovery, L3, stress (3× reps, deterministic):
 | Stress matrix: baseline / drop `SID` / drop `__Secure-1PSID` / drop `APISID`+`SAPISID`(+`LSID`) / sdk-minimal | OK × 3/3 each |
 | Stress matrix: drop `__Secure-1PSIDTS` | **DEAD-INIT × 3/3** |
 
-**The accept-rule model for Gemini.** For the init GET + `MaZiqc` listChats
-pair, on this account:
+**The accept-rule model for Gemini** *(2026-08-15 record, account `dhb-zeek`
+— superseded by Google's 2026-11-20 change; kept as the dated history of the
+pre-change world, see the update below)*. For the init GET + `MaZiqc`
+listChats pair, on this account:
 
 1. `__Secure-1PSIDTS` valid and fresh ⇒ accepted. It is the **only
    individually-required cookie**.
@@ -351,9 +390,56 @@ pair, on this account:
    profile failed not because its jar was malformed but because its PSIDTS was
    superseded server-side. Identical shape + fresh PSIDTS (post-L3) works.
 
-**Caveats (stated honestly).** Single account, non-Workspace, residential IP,
-one day. Only init + `MaZiqc` were ablated — **`StreamGenerate` (send) and
-`hNvQHb` (readChat) were NOT ablated; companions may matter there.**
+**Update — 2026-12-05 live ablation, post-2026-11-20 (account `evs-diegohb`,
+personal, non-Workspace, residential IP; research notes 2026-12-05 §2/§3).
+Google's 2026-11-20 change rewrote the accept rule.** Raw-`fetch` probes
+against `gemini.google.com/app` on the live jar, method as above:
+
+| # | Jar shape (cookies sent to gemini.google.com/app) | Result |
+|---|---|---|
+| 1 | full jar | HTTP 200, `SNlM0e` PRESENT (session ALIVE) |
+| 2 | minus `__Secure-1PSIDTS` + `__Secure-3PSIDTS` (`.google.com`) | HTTP 200, `SNlM0e` PRESENT — **PSIDTS not required while the secondary binding is live** |
+| 3 | minus `OSID` + `__Secure-OSID` | HTTP **302 → `accounts.google.com/ServiceLogin`** — OSID required |
+| 4 | minus PSIDTS, `OSID`, `__Secure-OSID` | HTTP 302 |
+| 5 | minus `__Secure-OSID` only (keep `OSID`) | HTTP 200, `SNlM0e` PRESENT — **`__Secure-OSID` optional** |
+| 6 | minus `OSID` only (keep `__Secure-OSID`) | HTTP 302 — **bare host-only `OSID` (domain `gemini.google.com`) is the required cookie** |
+| 7 | `RotateCookies` POST `[0,…]` (research notes §3) | 200; `Set-Cookie` mints `__Secure-1PSIDTS`, `__Secure-3PSIDTS`, `SIDCC`, `__Secure-1PSIDCC`, `__Secure-3PSIDCC` (all `.google.com`); merged jar still probes 200 + `SNlM0e` |
+
+**The accept-rule model, post-2026-11-20.** For the init GET + `MaZiqc`
+pair, on this account:
+
+1. **Tier 1 — always required:** `SID`, `__Secure-1PSID`, and host-only
+   `OSID` @ `gemini.google.com` (`__Secure-OSID` does not substitute).
+2. **`__Secure-1PSIDTS` is conditional:** required only while the secondary
+   binding is incomplete or expired. Binding complete = `OSID` present, OR
+   `APISID`+`SAPISID` together with bare `LSID` (the pair alone fails,
+   notebooklm-py #1977); *live* = the binding rows are unexpired, expiry read
+   the way the loader reads it (epoch seconds; `<=0`/absent = session cookie =
+   live; malformed = the row does not count). Probe 2 — 200 + `SNlM0e` with
+   ZERO PSIDTS rows — is the direct evidence.
+3. Both models are records of different worlds: the 2026-08-15 account
+   accepted a fresh-PSIDTS-only jar and had no `OSID` at all; the
+   2026-11-20 surface rejects OSID-less jars outright. The model above is
+   the pre-change record — do not read it as the current rule.
+
+**Why gemiterm's LOCAL tier-1 gate now requires `OSID` (and conditionally
+PSIDTS):** the app host 302s an OSID-less jar to ServiceLogin, so the session
+classifier (init GET + listChats, §2.6) would classify it `dead` anyway — the
+local gate does not change the verdict, it fails earlier with a message that
+names the missing cookie and the remedy (`gemiterm auth`). The PSIDTS waiver
+is the same shape: a binding-live jar without PSIDTS probes fine (row 2), so
+the validator no longer demands PSIDTS presence or routability while the
+binding is live. This is local-operability gating aligned with the observed
+server rule — not a new claim about a server mechanism. The executable
+authority for the rule is `src/auth/cookie-policy.ts`
+([§8](#8--validation-gating-and-the-status-probe-current)).
+
+**Caveats (stated honestly).** Single account per study (`dhb-zeek` 2026-08-15;
+`evs-diegohb` 2026-12-05), non-Workspace, residential IP, one day each. The
+2026-08-15 study ablated only init + `MaZiqc` — **`StreamGenerate` (send) and
+`hNvQHb` (readChat) were NOT ablated; companions may matter there.** The
+2026-12-05 update probed only the init GET — its row-2 PSIDTS waiver is not
+yet replicated against `MaZiqc`, let alone the un-ablated surfaces.
 Notebooklm's own standard is two-account replication; ours is pending. The
 freshness clock (§2.5) applies on top of any accept-rule.
 
@@ -371,15 +457,23 @@ Escalation, cheapest first. Each layer is a fallback for the one below it.
 
 | Rung | Mechanism | Browser? | Status | Revives a decayed session? |
 |---|---|:-:|---|---|
-| **L1** | Per-invocation HTTP `RotateCookies` POST | No | **[PLANNED]** | No — PSIDTS withheld on our account (§5.3) |
+| **L1** | Per-invocation HTTP `RotateCookies` POST | No | **[CURRENT — first rung everywhere (T5 recovery, T7 runner/keepalive/manual refresh, tickets #43/#45)]** | Yes on accounts that mint — PSIDTS+SIDCC mint live-validated 2026-12-05 (§5.3 update); withheld on the 2026-08-15 account. Either way non-fatal |
 | **L2** | Background keepalive | No | **[PLANNED]** | No — same engine as L1 |
-| **L3** | Browser-backed refresh from persistent profile | Yes (headless page load) | **[VALIDATED] — primary engine** | **Yes — resurrected a 9 h DEAD session** |
+| **L3** | Browser-backed refresh from persistent profile | Yes (headless page load) | **[VALIDATED] — fallback rung behind L1 (T7, ticket #45); still the resurrect engine** | **Yes — resurrected a 9 h DEAD session** |
 | **L4** | Master-token re-mint | No | **[FUTURE]** | Yes, by design (not built) |
 | **L5** | `GEMITERM_REFRESH_CMD` external hook | Depends | **[PLANNED]** | Depends on the script |
 | **L6** | Manual `gemiterm login` | Yes (headed) | **[CURRENT]** | Yes (human-driven) |
 | **L7** | OS-scheduled `gemiterm auth refresh` | Yes (L3 inside) | **[PLANNED]** | Prevents decay rather than reviving |
 
-### 4.1 L1 — HTTP `RotateCookies` POST **[PLANNED]**
+**Terminal verdict rung (T5, ticket #43).** The ladder's implemented order at
+every trigger site is: await any in-flight rotation → L1 → L3 → **verdict**.
+After L1 and L3 both decline, the session classifier (init GET + listChats,
+§2.6) delivers the verdict: `live` or `phantom` ⇒ recovery succeeds from the
+stored jar; `dead` ⇒ fatal `AuthenticationError`. The signed-out verdict is
+**classifier-gated** — rotation failure alone can never produce it
+(anti-pattern 3).
+
+### 4.1 L1 — HTTP `RotateCookies` POST **[CURRENT — first rung at every trigger site (T5 recovery; T7 runner/keepalive/manual refresh, tickets #43/#45)]**
 
 Fires once per CLI invocation, best-effort, before the first RPC. Wire in
 [§5](#5--the-rotatecookies-primitive). Guards:
@@ -392,27 +486,47 @@ Fires once per CLI invocation, best-effort, before the first RPC. Wire in
   killed by exactly this conflation).
 - **60 s throttle keyed on actual POST time** (in-memory per-process, like the
   ledger's `a780788` fix — not disk mtime, which unrelated writes refresh).
+  **[IMPLEMENTED 2026-12-05 (T4, ticket #42): keyed on the jar mtime instead**
+  **— the keepalive/refresh cadence writes the jar, so a fresh mtime already**
+  **means "a rotation just happened"; whether wired callers need the stricter**
+  **POST-time key is left to T7/D1.]**
 - **In-flight dedup** so concurrent callers share one POST.
 - `GEMITERM_SKIP_ROTATE_COOKIES=1` opt-out.
 - Cross-process lock added when L2 lands.
 
-What it buys today: SIDCC-family refresh, the `hfcr` readout, and a harmless
-identity-surface poke. What it does not buy: PSIDTS (§5.3).
+What it buys today (live-validated 2026-12-05 on profile `evs-diegohb`): a
+**full mint** — `__Secure-1PSIDTS` + `__Secure-3PSIDTS` + the SIDCC family —
+plus the `hfcr` readout and a harmless identity-surface poke. On the
+2026-08-15 ablation account the identical POST withheld PSIDTS 4/4 (§5.3 and
+its update): withholding is **account/session-dependent**, and both outcomes
+are handled — a mint is merged via CAS, a withheld response is no-heal,
+never-fatal, never a validity signal.
 
 ### 4.2 L2 — background keepalive **[PLANNED]**
 
 REPL-scoped automatic keepalive plus `GEMITERM_KEEPALIVE=<sec>` env opt-in for
 automation; 600 s default (matching `hfcr`), 60 s floor. Given the
 PSIDTS-withholding finding, L2's HTTP pokes may only refresh SIDCC on affected
-accounts — **browser-backed refresh is the reliable engine; L2 remains cheap
-insurance** and keeps the identity surface warm. Re-evaluate if L1 mint
-recovers (canary table, §9).
+accounts — browser-backed refresh is the reliable engine; L2 remains cheap
+insurance and keeps the identity surface warm. Re-evaluate if L1 mint
+recovers (canary table, §9). **[2026-12-05: the mint recovered (§5.3 update)
+— re-evaluation settled by T7: L1 is the first rung at every trigger site and
+L3 the fallback (§4.1, §4.3), so a future L2 would ride the same L1-first
+ordering; the rung stays [PLANNED].]**
 
-### 4.3 L3 — browser-backed refresh from the persistent profile **[VALIDATED] — primary engine**
+### 4.3 L3 — browser-backed refresh from the persistent profile **[VALIDATED] — fallback engine (behind L1), still the resurrect path**
 
 A page load on the persistent Chromium profile rotates PSIDTS via Google's
 own page JS. Validated end-to-end (playwright-cli, daemon-based): it
 resurrected a 9-hour DEAD session.
+
+**Trigger demotion (T7, ticket #45, decision D1):** every rotation trigger
+site (detached refresh-runner, keepalive tick, manual refresh, recovery
+ladder) now attempts L1 first and reaches this rung ONLY when L1 was
+ineligible / withheld / definitive-401 / failed. When L1 mints, L3 never
+runs — only one side may rotate a session's PSIDTS (the browser's DBSC
+rotation races ours otherwise, gemini2api doctrine). The rung's mechanics
+below are unchanged; only its callers changed.
 
 The flow, exactly as validated (see [docs/PLAYWRIGHT_CLI_API.md](PLAYWRIGHT_CLI_API.md)):
 
@@ -510,27 +624,52 @@ lifecycle, autostart permissions) for a single-process CLI.
 
 ### 5.1 The endpoint
 
-Wire byte-matched from notebooklm's `_auth/mint_service.py` (itself derived
-from HanaokaYuzu/Gemini-API):
+Wire live-validated 2026-12-05 on profile `evs-diegohb` (research notes §3),
+superseding the byte-match from notebooklm's `_auth/mint_service.py` (itself
+derived from HanaokaYuzu/Gemini-API) where they differ:
 
 ```
 POST https://accounts.google.com/RotateCookies
 Content-Type: application/json
 Origin: https://accounts.google.com
+User-Agent: <the shared BROWSER_USER_AGENT Chrome-family string (src/auth/auth-constants.ts), same as session-classifier.ts sends>
 
-[000,"-0000000000000000000"]
+[0,"-0000000000000000000"]
 ```
 
-- **Headers: ONLY those two.** No `User-Agent`, no `Referer` — the HTTP
-  client's default UA goes out (notebooklm sends httpx-default; our harness
-  replicated the SDK's `axios/1.19.0`). Unknown whether Google requires any
-  specific UA.
-- The body is a JSPB sentinel: `000` is `0` with leading zeros (valid in
-  Google's JSPB parser, invalid in strict JSON); `"-0000000000000000000"`
-  means "no prior `__Secure-1PSIDTS` — mint fresh from persistent identity
-  alone."
-- `follow_redirects: true`, and **collect `Set-Cookie` from EVERY redirect
-  hop** (httpx jar semantics). A single-response read misses hops.
+- **Body: `[0,…]`, plain zero.** The reference repo's `[000,"-0000000000000000000"]`
+  sentinel is invalid strict JSON (leading zero) and is now rejected with
+  **HTTP 400** (moodRobotics/notebooklm-mcp-server#1, confirmed in
+  production). `"-0000000000000000000"` still means "no prior
+  `__Secure-1PSIDTS` — mint fresh from persistent identity alone."
+- **Headers: those three.** `Content-Type` + `Origin` (original wire) plus a
+  browser UA — live-validated 2026-12-05 with the classifier's Chrome-family
+  UA string; a shared constant (`BROWSER_USER_AGENT`) keeps every probe
+  surface on one UA.
+- **Request-jar composition (2026-11-20 rule):** build the outbound Cookie
+  header from the stored jar's rows that route to
+  `accounts.google.com` (`.google.com` + `accounts.google.com` families:
+  `SID`, `HSID`, `SSID`, `APISID`, `SAPISID`, `SIDCC`, `LSID`,
+  `__Secure-1PSID`, `__Secure-1PSIDTS`, …) and **strip `OSID` and
+  `__Secure-OSID`** — host-scoped to `gemini.google.com`, they poison the
+  call (moodRobotics #1). This is request composition for THIS POST only,
+  never a jar filter: the stored jar keeps every name (§7's domain-only
+  rule; name filtering of stored jars stays banned). Implemented in
+  `src/auth/rotation-client.ts` (ticket #42), pinned by
+  `tests/auth-regression/invariant-rotation-client.test.ts`.
+- 15 s timeout, redirects followed (`fetch` follows hops automatically; the
+  validated mints land on the terminal 200's `Set-Cookie` headers).
+- **Response classification (L1 contract, ticket #42):** HTTP 2xx + a minted
+  gemini-routable unexpired `__Secure-1PSIDTS` ⇒ success, merge the minted
+  PSIDTS+SIDCC-family rows back via CAS (§7 — a rotation supersedes the old
+  PSIDTS server-side, so it must be persisted or the jar goes stale under
+  its own rotation). 2xx **without** a routable mint ⇒ *withheld* — no heal,
+  non-fatal, and never a validity signal (Appendix A3). **HTTP 401 ⇒
+  *definitive*** (DBSC-challenged session — stop retrying L1, fall through
+  to L3; the ledger's 2026-08-09 entry documents the killed-session cost of
+  reading this as API death). HTTP 400 ⇒ withheld-equivalent no-heal plus a
+  distinct wire-drift log. Network error/timeout ⇒ typed best-effort
+  failure, never thrown at callers.
 
 ### 5.2 The successful response
 
@@ -559,14 +698,28 @@ with `hfcr=600` and minted the SIDCC family (`NID`, `SIDCC`,
 
 This matches notebooklm's canary "Gemini-API's bare-sentinel rotation reported
 decaying under DBSC" — the upstream warning for exactly this primitive.
-Consequences:
+Consequences (as drawn 2026-08-15):
 
-- On this account, today, **HTTP rotation is a cheap best-effort supplement**
+- On that account, **HTTP rotation was a cheap best-effort supplement**
   (SIDCC refresh, `hfcr` readout) — **not a PSIDTS engine.**
 - Harmlessness confirmed: the post-rotate probe on the live session stayed
   OK (14 chats).
 - **Re-verify periodically.** If PSIDTS-mint returns, L1 gains primary-engine
   status and L3 becomes the fallback (canary table, §9).
+
+**Update 2026-12-05 — the mint exists; withholding is account-dependent.**
+On profile `evs-diegohb` (research notes 2026-12-05 §3) the identical POST —
+same endpoint, `[0,…]` body, browser UA — returned **200 and minted
+`__Secure-1PSIDTS`, `__Secure-3PSIDTS`, `SIDCC`, `__Secure-1PSIDCC`,
+`__Secure-3PSIDCC`** (all `.google.com`), declared `hfcr=600`, and the merged
+jar still probed live (200 + `SNlM0e`). Withholding is therefore
+**account/session-dependent, not a property of the endpoint**: 4/4 withheld on
+`dhb-zeek` (2026-08-15), minted on `evs-diegohb` (2026-12-05). Both records
+stand. The re-verify canary above has fired: **L1 is the first rung at every
+trigger site and L3 the fallback (§4, T7)** — and a withheld response remains
+no-heal-but-never-fatal on accounts where it still happens. This section's
+heading records the 2026-08-15 finding; §4.1 and §5.1 carry the current
+contract.
 
 ### 5.4 Throttling and guards **[PLANNED]**
 
@@ -691,22 +844,69 @@ Mirrors notebooklm's resolved hazard set, adapted to our ledger's scar tissue:
 
 ---
 
-## 8 · Validation gating and the status probe **[PLANNED]**
+## 8 · Validation gating and the status probe **[CURRENT]**
 
-Two tiers, informed by — but isolated from — capture policy:
+Two tiers plus one conditional, implemented 2026-12-05 — informed by, but
+isolated from, capture policy. The **executable authority is
+`src/auth/cookie-policy.ts`**, the shared policy module (ported from
+notebooklm-py's `cookie_policy`, adapted to Gemini's live-validated rules):
+`missingRequiredCookies` computes the tier-1 set, `hasValidSecondaryBinding` /
+`secondaryBindingIsLive` decide the PSIDTS waiver, `hasRequiredOsid` pins the
+app-host OSID rule, `rotateEligible` gates the L1 POST. Every consumer — the
+validator gate, the login capture gate, `isActive` status reporting, recovery
+preconditions — routes through that module so the surfaces cannot drift
+(the doc mirror below must not drift from it either; the doc-pointer
+invariant `tests/auth-regression/invariant-post-nov-fixtures.test.ts` pins
+this section records the rule).
 
-- **Tier 1 (raise-or-warn):** `__Secure-1PSIDTS` present **AND routable** —
-  RFC 6265 simulation against `accounts.google.com` (expiry + domain/path
-  matching), not just name presence. A present-but-unroutable PSIDTS is
-  treated as missing. Plus `__Secure-1PSID` present as the practical identity
-  anchor — whether this raises or warns is a marked **design decision**
-  (ablation says droppable; practice says it is the SDK's primary credential).
+- **Tier 1 (raise, typed `SessionValidationError`, one message per missing
+  cookie, each naming `gemiterm auth` as the remedy):** `__Secure-1PSID`
+  present; `SID` present; and **host-only `OSID` — name exactly `OSID`,
+  domain `gemini.google.com`** (`__Secure-OSID` does NOT substitute;
+  row/domain-aware whenever storage rows are available, best-effort
+  name-only fallback without them). The OSID raise implements the
+  2026-11-20 app-host requirement (§2.1, §3.3 update): without it
+  gemini.google.com 302s to ServiceLogin, so the classifier would return
+  `dead` anyway — the gate just fails earlier, with an actionable message
+  naming the cookie, the domain, and the remedy.
+- **Tier 1 conditional — `__Secure-1PSIDTS`:** required (present AND
+  RFC-6265-routable to `gemini.google.com` — the existing scope/expiry
+  check) **only while the secondary binding is incomplete or expired.**
+  Waiver semantics: a live binding — `OSID`, or `APISID`+`SAPISID` together
+  with bare `LSID`, over unexpired rows (expiry read the way the loader
+  reads it: epoch seconds, `<=0`/absent = session cookie = live, malformed =
+  the row does not count) — waives BOTH the presence requirement and any
+  routability expectation on PSIDTS rows (ablation row 2, §3.3 update).
+  When PSIDTS is required, the old routability raise (`expired or not
+  routable … present scopes: […]`) still fires.
 - **Tier 2 (warn once):** companion set present (`SID`/`HSID`/`SSID`/
-  `APISID`/`SAPISID`…) — defense in depth for the un-ablated surfaces
-  (StreamGenerate, readChat), never a capture trim.
+  `APISID`/`SAPISID`/`SIDCC`/`NID`) — defense in depth for the un-ablated
+  surfaces (StreamGenerate, readChat), never a capture trim. (Currently
+  unreachable through the tier-1 gate: `SID` is both tier-1 and a companion,
+  so every tier-1-valid jar carries a companion.)
+- **Login capture gate** (`CookieSession.waitForGate`): accepts the capture
+  iff the observed browser rows hold ALL of a gemini-routable
+  `__Secure-1PSID` (unchanged), the required OSID row via `hasRequiredOsid`,
+  and `__Secure-1PSIDTS` routable **OR** `secondaryBindingIsLive` over the
+  observed rows — the same predicates as the validator, from the same module
+  (T6, ticket #44; reverses fix-7's accepted risk). The pre-save backstop IS
+  `validator.validate` on the domain-filtered payload — gate and backstop
+  share the one rule set; a failing payload is never persisted and any
+  pre-existing jar is preserved byte-for-byte.
+- **SDK wire surface:** the client receives the **full gemini-routable cookie
+  header** — every jar row routable to `GEMINI_APP_URL`, the exact row set
+  the session classifier sends (no-drift invariant,
+  `tests/auth-regression/invariant-sdk-wire-surface.test.ts`) — not
+  PSID(+PSIDTS) only (T3, ticket #41). Google's 2026-11-20 rule makes the
+  narrow 2-cookie surface 302 even on a perfect jar.
+- **`isActive` / status:** binding-aware via the policy module — active =
+  `__Secure-1PSID` + `SID` + tier-1 OSID present AND (`__Secure-1PSIDTS`
+  present OR `secondaryBindingIsLive(rows)`); never the old name-only
+  PSID+PSIDTS check.
 - **`gemiterm status` probe:** the §2.6 classifier, read-only, no side
-  effects — init tokens + listChats limit 1. Phantom ⇒ suggest/trigger L3
-  recovery; dead ⇒ recovery ladder from L3 down.
+  effects — init tokens + listChats. It remains the ONLY liveness oracle;
+  cookie requirements and rotation outcomes never decide validity
+  (anti-pattern 3).
 
 ---
 
@@ -717,9 +917,9 @@ Tripwires that would shift the threat model:
 | Signal | Meaning | Action |
 |---|---|---|
 | `RotateCookies` 401 in production | DBSC extended to non-Chrome paths | Harden browser-backed L3; build the CDP-attach arm |
-| `RotateCookies` 200-but-no-PSIDTS | **CURRENT STATE on our account** | Don't rely on L1 for PSIDTS; monitor for recovery |
+| `RotateCookies` 200-but-no-PSIDTS | Account/session-dependent: withheld 4/4 on `dhb-zeek` (2026-08-15); mints on `evs-diegohb` (2026-12-05) — §5.3 update | Treat as no-heal, never fatal; L1 stays first rung, L3 the fallback |
 | Phantom detected on a fresh (< 10 min) session | Not rotation drift | Investigate risk-scoring / IP / other-client supersession |
-| Init GET serves tokens again after a RotateCookies `hfcr`-only probe | L1 mint recovered | Consider promoting L1 to primary engine |
+| Init GET serves tokens again after a RotateCookies `hfcr`-only probe | L1 mint recovered — **FIRED 2026-12-05** | Done: L1 promoted to first rung at every trigger site (§4.1, T7) |
 | Chrome DBSC GA / Workspace session-binding leaves beta | Enforcement wave approaching | Reassess L4 master-token and CDP plans |
 
 ---
@@ -845,6 +1045,450 @@ do not re-litigate them.
 ---
 
 ## Changelog
+
+- **2026-12-05** — post-Nov auth adaptation: shared cookie-policy module +
+  validator/wire/capture/rotation/recovery wiring (spec #38, tickets
+  #39–#45; openspec/changes/adapt-auth-2026-11). Symptom:
+  after Google's 2026-11-20 change every auth flow fails on healthy profiles —
+  `PSIDTS rotation timed out … (no change from baseline)` followed by the
+  fatal `Could not rotate __Secure-1PSIDTS … the browser session appears
+  signed out server-side` — because no code surface modeled the
+  live-validated rules: host-only `OSID` on `gemini.google.com` is tier-1
+  (ablation rows 3–6), and `__Secure-1PSIDTS` is optional while the secondary
+  binding is complete and unexpired (ablation row 2). Changes (T1 slice —
+  policy module only; later 2026-12-05 sub-entries extend it as T2–T7 wire
+  call sites):
+  - New pure policy module `src/auth/cookie-policy.ts` (the single shared
+    rule set, ported from notebooklm-py #2534 @d6344c73, adapted to Gemini):
+    `hasValidSecondaryBinding` (:42 — `OSID`, or `APISID`+`SAPISID` together
+    with bare `LSID`; the pair alone fails per notebooklm-py #1977),
+    `secondaryBindingIsLive` (:84 — completeness among unexpired rows; expiry
+    read like `isRoutableTo` at `src/auth/cookie-validation.ts:32`: epoch
+    seconds, `<=0`/absent = session cookie = live, malformed/non-numeric = row
+    does not count), `missingRequiredCookies` (:137 — tier-1
+    `__Secure-1PSID`+`SID`+`OSID`@`gemini.google.com`, row/domain-aware OSID
+    check when storage rows are passed with a best-effort name-only fallback;
+    `__Secure-1PSIDTS` reported missing only when absent AND the binding does
+    not hold), `rotateEligible` (:170 — `SID` + `OSID` or `APISID`+`SAPISID`,
+    deliberately without the LSID conjunct: the RotateCookies POST
+    precondition must not gate on the post-recovery condition, notebooklm-py
+    #2061).
+  - Constants `SID_COOKIE_NAME` (:5), `OSID_COOKIE_NAME` (:16),
+    `OSID_REQUIRED_DOMAIN` (:17), `SECONDARY_BINDING_TRIPLE_NAMES` (:18),
+    `SECONDARY_BINDING_PAIR_NAMES` (:19) in `src/auth/auth-constants.ts`.
+    `COMPANION_COOKIE_NAMES` keeps its pre-existing warn-set semantics —
+    OSID/LSID awareness lives in the policy module, not the companion set.
+  - No jar filtering introduced: the module exports requirement predicates
+    only; capture/persistence keep filtering by domain only.
+  - Invariant coverage: tests/auth-regression/invariant-cookie-policy.test.ts,
+    tests/auth/cookie-policy.test.ts.
+  - T3 sub-entry — validator tier-1 gate rewritten onto the policy module
+    (`src/auth/cookie-validation.ts`; OSID strictness per decision #48: hard
+    raise with an actionable message). `CookieValidator.validate` now raises
+    `SessionValidationError` on any `missingRequiredCookies` hit: absent
+    `__Secure-1PSID` (unchanged message), absent `SID` (new explicit raise,
+    same shape), absent host-only `OSID` @ `gemini.google.com` (names the
+    cookie, the domain, `__Secure-OSID` non-substitution, and
+    `Run 'gemiterm auth' to authenticate.`), and absent `__Secure-1PSIDTS`
+    when the secondary binding is incomplete or expired (the waiver no longer
+    applies). The routability raise (`expired or not routable … present
+    scopes: […]`) now fires ONLY while PSIDTS is required (binding not live
+    per `secondaryBindingIsLive` over the storage rows); a live binding
+    waives both PSIDTS presence and any routability expectation on its rows
+    (ablation row 2). Tier-2 companion warn-once code is unchanged; note it
+    is now unreachable through `validate()` because SID is both tier-1 and a
+    companion name, so every tier-1-valid jar carries a companion.
+  - T3 sub-entry — SDK wire surface (the "hidden second break"): the SDK
+    client no longer receives PSID(+PSIDTS) only. `toSdkCookieConfig`
+    (`src/auth/cookie-session.ts`) now hands over `routableCookies` = every
+    jar row routable to `GEMINI_APP_URL`, computed by the new shared
+    `routableCookieRows` helper in `cookie-validation.ts` — the exact row set
+    `session-classifier.ts:buildCookieHeader` sends on its probe, so the
+    classifier header and the SDK header cannot drift (no-drift invariant).
+    `gemini-client-wrapper.ts` populates `client.cookies` from that row set
+    (the SDK flattens it into one Cookie header per request; live-validated
+    shape: 200 + SNlM0e on gemini.google.com with exactly such a header),
+    and `forProfile` passes the row set through. The CLI loader/cache
+    construction sites (`src/cli/index.ts`) use `toSdkCookieConfig` instead
+    of hand-flattening. Arming/cache semantics unchanged: `lastArm`,
+    `ensureSession` staleness, and the default-client cache still key on the
+    routable PSIDTS value (or null) — only the wire surface changed.
+  - T3 sub-entry — status surface: `isActive`
+    (`src/infrastructure/storage.ts`) is binding-aware via the policy module
+    instead of name-only PSID+PSIDTS: active = `__Secure-1PSID` + `SID` +
+    tier-1 OSID row present AND (`__Secure-1PSIDTS` present OR
+    `secondaryBindingIsLive(rows)`). `getCookieExpiryTimestamp` untouched.
+  - T3 deliberate re-pins (old contract → new contract, all disclosed):
+    legacy pre-Nov jars without SID/OSID (2-cookie shape, `freshFullJar`,
+    `trimmedFourCookieJar`) now fail validation and the capture backstop
+    rejects OSID-less state-save payloads, so the trimmed 4-cookie artifact
+    capture flips from "persisted as-is" to rejected
+    `LoginUnroutableError` with the pre-existing jar byte-preserved; the
+    no-name-filter capture invariant re-pins on the post-Nov full jar.
+  - T3 invariant coverage: tests/auth-regression/
+    invariant-validator-contract.test.ts (post-Nov fixture ablation
+    contracts: `postNovFullJar` passes, `bindingOnlyNoPsidtsJar` passes,
+    `noOsidJar` fails naming OSID+domain+remedy, `expiredBindingJar` fails
+    via the PSIDTS-required path), tests/auth-regression/
+    invariant-sdk-wire-surface.test.ts (new: no-drift config/row pin for
+    `postNovFullJar`, `bindingOnlyNoPsidtsJar` and a youtube-scope-trap jar;
+    wrapper `client.cookies` population incl. the PSIDTS-null case; arming
+    semantics unchanged), tests/auth/cookie-validation.test.ts (matrix),
+    tests/auth/cookie-session.test.ts, tests/auth/rotation-wait-completion
+    .test.ts, tests/infrastructure/storage.test.ts,
+    tests/services/gemini-client-wrapper.test.ts,
+    tests/auth-regression/invariant-capture-integrity.test.ts.
+  - T4 slice (ticket #42) — L1 HTTP RotateCookies rung implemented:
+    - New `src/auth/rotation-client.ts` (`RotationClient.rotate(profile)`):
+      best-effort POST to `https://accounts.google.com/RotateCookies`, body
+      exactly `[0,"-0000000000000000000"]` (valid JSON — the reference
+      `[000,…]` sentinel is now HTTP 400 invalid JSON),
+      `Content-Type`+`Origin`+browser UA headers, 15 s timeout
+      (`AbortSignal`), redirects followed, `fetch` injectable (no network in
+      CI).
+    - Request-jar composition strips `OSID`/`__Secure-OSID` from the OUTBOUND
+      header only (host-scoped to gemini, moodRobotics#1) — the STORED jar
+      keeps every row; composition-not-filter is the module's headline
+      docstring and a pinned invariant.
+    - Guards before firing: `rotateEligible` on the allowed-domain row names
+      (no POST when ineligible), 60 s mtime-keyed floor (a jar written < 60 s
+      ago skips — supersedes §4.1's planned POST-time key, noted there; the
+      keepalive/refresh cadence makes fresh-mtime the common case), and a
+      per-profile in-process claim (module-level set keyed on the canonical
+      profile path) so concurrent callers share one POST; cross-process
+      coordination stays with the refresh-runner lock.
+    - Result taxonomy (never a liveness verdict — anti-pattern 3, stated in
+      the module docstring): 2xx + minted gemini-routable unexpired
+      `__Secure-1PSIDTS` ⇒ `{rotated:true, minted:[…]}` (the
+      PSIDTS+3PSIDTS+SIDCC+1PSIDCC+3PSIDCC rows from Set-Cookie); 2xx
+      without one ⇒ `{rotated:false, withheld:true}` (no heal, persists
+      nothing); 401 ⇒ `{rotated:false, definitive:true}` (DBSC-challenged;
+      callers must not retry L1, they fall through to L3); 400 ⇒
+      `{rotated:false}` with a distinct wire-drift warn; network
+      error/timeout ⇒ `{rotated:false, error:RotationRequestError}` (new
+      typed error in `src/core/errors.ts`), swallowed — no throw to callers.
+    - Persistence: minted rows merged via `CookieStore` CAS on identity
+      `(name, domain, path)` with the full merged jar as the target list
+      (partial target lists would tombstone sibling rows); only rows whose
+      value actually changed are written, and a no-change mint performs no
+      write at all.
+    - `BROWSER_USER_AGENT` hoisted to `src/auth/auth-constants.ts` and now
+      shared by `session-classifier.ts` and the rotation client (one probe
+      UA, no drift); `SECURE_OSID_COOKIE_NAME` added alongside the existing
+      OSID constants.
+    - Lifecycle doc §5.1 updated to the live-validated wire (`[0,…]` body,
+      browser UA, OSID-strip composition rule, 401=DBSC-definitive and the
+      full response taxonomy) and §4.1's throttle bullet annotated with the
+      implemented mtime key; the full doc pass stays with T8.
+    - No callers wired (recovery/keepalive/runner consume this in T5/T7);
+      `browser-refresher.ts` and `playwright-cli-driver.ts` untouched.
+    - Invariant coverage: tests/auth-regression/invariant-rotation-client.test.ts
+      (eligibility-no-network, withheld-persists-nothing, definitive-401
+      shape, strip-is-request-only with the stored jar intact, CAS sibling
+      safety) + tests/auth/rotation-client.test.ts (wire contract, OSID
+      strip, mint parsing, withheld/401/400/network classification, guards,
+      CAS merge).
+  - T5 slice (ticket #43) — recovery verdict ladder rewritten; rotation
+    failure is no longer terminal on an authenticated session:
+    - `RecoveryRung.recover` (`src/auth/recovery.ts`) now runs: await
+      in-flight rotation (unchanged, `CookieSession.recover`) → **L1**
+      `RotationClient.rotate` (fast, no browser; a mint ⇒ re-arm + success
+      without opening any browser — pinned by a driver-fake spawn counter) →
+      **L3** `rotatePsidts` under `recover-<profile>` (only when L1 was
+      ineligible / withheld / definitive-401 / failed; guard shapes
+      `rateLimited` and `inFlight` skip L3 — a rotation just landed or is
+      still running, so the verdict rung decides) → **verdict rung**: the
+      session classifier (`init GET + listChats`) runs BEFORE any fatal
+      error. `live` OR `phantom` ⇒ recovery SUCCEEDS (re-arm from the
+      stored jar; no error). `dead` ⇒ fatal `AuthenticationError`. A
+      classifier that throws/unreachable ⇒ the existing generic
+      `Session refresh failed …` wrap — never a signed-out claim without a
+      verdict.
+    - **Phantom is authenticated** (ticket-text correction): the ticket body
+      said classifier `phantom`/`dead` ⇒ fatal; that is wrong for `phantom` —
+      a phantom session is a signed-in session with zero chats
+      (`SessionState`, `src/core/types.ts`). Recovery SUCCEEDS on `phantom`,
+      identically to `live`. The fatal path is exclusive to `dead` and to
+      unreachable/exception classifier failures (generic message).
+    - Pinned-message change (deliberate, invariant-rotation-single-flight):
+      OLD `Could not rotate __Secure-1PSIDTS for profile '<p>' (no change
+      from baseline within the rotate budget) - the browser session appears
+      signed out server-side. Run 'gemiterm auth' to re-authenticate.` → NEW
+      `Session for profile '<p>' confirmed signed out server-side by the
+      live session check (rotation could not refresh __Secure-1PSIDTS). Run
+      'gemiterm auth' to re-authenticate.` The string `signed out
+      server-side` is now emitted ONLY after a confirming `dead` verdict
+      (doc anti-pattern 3: rotation outcomes are never a liveness oracle);
+      the error also now carries `{profileName, sessionState: "dead"}`.
+    - Wiring: `createCookieSession` (`src/auth/cookie-session.ts`)
+      constructs the shared `RotationClient` (same `CookieStore` + logger)
+      and hands it to the rung alongside the classifier seam;
+      `waitForRotation`/await-in-flight semantics are untouched (pinned by
+      invariant-await-rotation); `browser-refresher.ts` internals and
+      `playwright-cli-driver.ts` argv untouched.
+    - Invariant coverage: tests/auth-regression/
+      invariant-rotation-single-flight.test.ts (verdict-ladder pins + the
+      classifier-gated signed-out message pin + L1-mint-never-spawns-browser
+      spawn counter), tests/auth/recovery.test.ts (ladder order, L3 trigger
+      set, live/phantom success, dead fatal, classifier-throw generic wrap,
+      re-arm on every success path),
+      tests/auth-regression/invariant-capture-integrity.test.ts (L3
+      on-disk propagation now behind an L1 no-mint gate).
+  - T6 slice (ticket #44) — login capture gate aligned to the post-Nov
+    policy; **reverses fix-7's accepted risk**. Rationale (notebooklm-py
+    #2534 + live ablation 2026-12-05): Google sign-in frequently does NOT
+    mint a `.google.com` PSIDTS, and host-only `OSID` on
+    `gemini.google.com` is the app-host requirement since 2026-11-20 — under
+    fix-7 the gate demanded a gemini-routable PSID/PSIDTS pair, so a healthy
+    binding-only capture hung for the whole budget and then failed with
+    `LoginUnroutableError`.
+    - `CookieSession.waitForGate` (`src/auth/cookie-session.ts`) now accepts
+      the capture iff the observed browser rows hold ALL of: a
+      gemini-routable `__Secure-1PSID` (unchanged); host-only `OSID` @
+      `gemini.google.com` via the policy module's `hasRequiredOsid` (now
+      exported; `__Secure-OSID` does not substitute — decision #48);
+      `__Secure-1PSIDTS` routable OR `secondaryBindingIsLive` over the
+      observed rows. The gate polls raw browser rows (domains/expiries
+      included), so the row-aware policy predicates apply to them directly.
+    - Pre-save backstop is now exactly `validator.validate(payload)` + jar
+      preservation on throw: the duplicate PSIDTS-specific rejection WAS the
+      old gate's routable-pair requirement and is gone with the rewrite —
+      gate and backstop share the one T3 rule set (no-drift).
+    - `LoginUnroutableError` guidance computes the missing requirements from
+      the last observed rows and names them precisely (`__Secure-1PSID` /
+      `OSID` @ `gemini.google.com` with the `__Secure-OSID` non-substitution /
+      `__Secure-1PSIDTS` required-unless-binding-live) plus the remedy
+      (reload the gemini.google.com/app page or re-run `gemiterm auth`). The
+      typed default message in `src/core/errors.ts` states the same
+      contract. The saw-evidence trigger widened from "PSID and PSIDTS both
+      named" to "any of PSID/PSIDTS/OSID named", so OSID-less and
+      binding-expired shapes get the actionable error instead of the
+      misleading "No auth cookies detected" `LoginTimeoutError`;
+      `LoginTimeoutError` itself (no gate cookie name ever observed)
+      unchanged.
+    - `confirm()` adds one dim line — `OSID @ gemini.google.com: ✅/❌ ·
+      secondary binding live/incomplete/expired`; output otherwise stable.
+    - Not touched (owned elsewhere): `recover()`/`recovery.ts` (T5),
+      `waitForRotation`, arming/staleness, driver argv.
+    - Fixture note: the T2 `bindingOnlyNoPsidtsJar` shape fits the observed
+      capture rows directly (every domain passes the domain-only filter,
+      far-future expiries), so no capture-specific fixture variant was
+      needed; the invariant drives gate → backstop → `saveFullJar` on it.
+    - Invariant coverage: tests/auth-regression/
+      invariant-capture-integrity.test.ts (new `capture gate policy
+      alignment` block: binding-only capture satisfies gate, backstop, and
+      persists the PSIDTS-less jar; OSID-less rows never satisfy the gate —
+      OSID-naming guidance, byte-preserved jar, state-save never read;
+      `__Secure-OSID` substitution never satisfies; expired binding rows
+      without PSIDTS never satisfy; the trimmed 4-cookie artifact re-pins
+      from backstop-rejected to GATE-rejected) + tests/auth/
+      cookie-session.test.ts (gate matrix: happy path unchanged, #2534 shape
+      accepts and persists, expired-PSIDTS-with-live-binding accepts, no-OSID
+      guidance, `__Secure-OSID`-only timeout, expired-binding guidance,
+      anonymous-only unchanged) + the T1/T3/T4 invariant files re-run
+      unchanged.
+  - T7 slice (ticket #45, decision D1) — rotation engine demoted to the
+    fallback rung at every trigger site; routine staleness never opens a
+    browser:
+    - Shared L3 trigger set: new `browserFallbackWorthy`
+      (`src/auth/rotation-client.ts`) — `ineligible || withheld ||
+      definitive || error` — replaces recovery's private `browserWorthy`
+      (delegating now) and is consumed by ALL FOUR sites, so the trigger set
+      cannot drift between the ladder, the runner, the keepalive, and manual
+      refresh. Guard shapes (`rateLimited`: the fresh mtime proves a rotation
+      just landed; `inFlight`: another caller owns this process's POST) are
+      NOT browser-worthy at any site — they resolve "no rotation" quietly.
+    - Detached runner (`src/auth/refresh-runner.ts` `runRefresh`): L1
+      `RotationClient.rotate` first → an L1 mint returns `rotated:true` with
+      the browser rung skipped entirely (D1: only one side may rotate a
+      session's PSIDTS — the shared-profile DBSC race) → L3
+      `rotatePsidts` only on the failure set, with the same on-disk-baseline
+      mechanics as before. Lock/single-flight semantics byte-identical: the
+      lock is acquired by the spawning parent and released in the finally on
+      every path (L1 mint, L3 success, L3 throw, L1 contract violation). An
+      L1 throw (client contract violation) degrades to "L1 failed" and still
+      reaches L3 (recovery precedent). `spawnDetachedRefreshRunner` spawn/
+      env/log mechanics untouched; the child's `import.meta.main` wires ONE
+      shared `RotationClient`/`CookieStore` instance with the refresher (the
+      T5 createCookieSession pattern).
+    - Keepalive (`src/auth/session-keepalive.ts` `tick()`): L1-first inside
+      the unchanged fast-path + cooldown gates. An L1 mint updates
+      `lastObservedBaseline` via the existing post-rotation baseline logic
+      (fed by the minted rows, store re-read fallback) and records the
+      shared cooldown; L3 fires only on the failure set with
+      `lastObservedBaseline` as its baseline. Failures stay warn+reschedule,
+      never fatal; an L1 throw degrades to the browser rung.
+    - Manual refresh (`src/auth/cookie-session.ts` `refresh()`): same
+      L1-first ordering inside the unchanged cooldown gate; an L1 mint
+      records the cooldown (so a following keepalive tick or refresh within
+      the 60 s floor is suppressed) and skips the browser; L3 on the failure
+      set records the cooldown only on a mint, as before.
+      `createCookieSession` hands the SAME `RotationClient` instance to the
+      recovery rung, the facade, and the keepalive; `createKeepalive` passes
+      it through. Stale-arm (`ensureSession`) spawn semantics unchanged —
+      the runner itself is L1-first, and `waitForRotation` observes the jar +
+      runner lock, not the rung.
+    - `browser-refresher.ts` and `playwright-cli-driver.ts` argv surfaces
+      UNTOUCHED (regression-gated): `openHeadless`/`openHeaded`/`stateSave`
+      byte-identical; the 2-poll anonymous fast-fail stays (it classifies the
+      BROWSER being signed out, still correct for the L3 fallback). The L1
+      mint supersedes server-side and is persisted via CAS before the rung
+      resolves, so the supersession doctrine holds on the new path too.
+    - Liveness semantics stay OUT of the rotation path: no site reads a
+      rotation outcome as a session verdict — T5's verdict ladder owns that
+      (anti-pattern 3).
+    - Invariant coverage: tests/auth-regression/
+      invariant-rotation-demotion.test.ts (NEW: driver-fake spawn counters —
+      L1 mint ⇒ `openHeadless` count 0 and the minted jar on disk, for the
+      runner via the REAL BrowserRefresher + REAL RotationClient with
+      hermetic fetch; L1 ineligible ⇒ exactly one browser rotation;
+      keepalive and facade-refresh legs), tests/auth-regression/
+      invariant-rotation-single-flight.test.ts (runner lock lifecycle with
+      L1-first: released + re-acquirable after L1-mint, L1-failure→L3, and
+      crashed-browser runs), tests/auth-regression/
+      invariant-await-rotation.test.ts (an L1-minted jar observed in the
+      same poll window as the released runner lock still re-arms the
+      waiter), tests/auth-regression/invariant-keepalive-baseline.test.ts
+      (post-L1-mint baseline through the real client),
+      tests/auth/refresh-runner.test.ts (L1-first order, D1 skip, failure
+      set, guard shapes, contract-violation degradation, lock release on all
+      paths), tests/auth/session-keepalive.test.ts, tests/auth/
+      cookie-session.test.ts (refresh L1-first + cooldown semantics).
+      `invariant-bunx-only-invocation.test.ts` and
+      `invariant-cross-os-profile-guard.test.ts` pass UNCHANGED.
+  - T8 slice (ticket #46) — lifecycle-doc consistency pass + OpenSpec delta;
+    no code changes. Goal: the canonical doc matches the post-Nov reality
+    without contradicting the 2026-08-15 empirical record (authority order:
+    this doc > ablation findings > everything else):
+    - TL;DR + header block: the three 2026-08-15 ablation claims marked as
+      dated records; new dated update paragraph (2026-11-20 host-only OSID
+      requirement, PSIDTS-optional-with-live-binding, RotateCookies mint,
+      L1-first ladder); ladder/status summary lines brought to the
+      implemented state; `Last Updated` bumped.
+    - §2.1: the "No `OSID` in Gemini's jar" record kept as dated history +
+      the 2026-11-20/2026-12-05 update (bare host-only `OSID` @
+      `gemini.google.com` required, `__Secure-OSID` optional/non-substituting,
+      ecosystem cross-references, `hasRequiredOsid` pointer).
+    - §3.3: heading now `**[VALIDATED 2026-08-15 · UPDATED 2026-12-05]**`;
+      the pre-Nov accept-rule model marked as dated history; added the
+      2026-12-05 six-probe ablation table + RotateCookies mint row, the
+      post-2026-11-20 accept-rule model (tier-1 `SID` + `__Secure-1PSID` +
+      host-only `OSID`; `__Secure-1PSIDTS` required only while the secondary
+      binding — `OSID`, or `APISID`+`SAPISID`+bare `LSID` — is incomplete or
+      expired), and the local-gating rationale (the app host 302s OSID-less
+      jars, so the classifier would return dead anyway — the tier-1 gate
+      fails earlier with a better message). Caveats updated to cover both
+      studies (the 2026-12-05 probes were init-GET only).
+    - §4: L1 ladder row's "revives" cell corrected (mint observed 2026-12-05;
+      withholding account-dependent); §4.1 "what it buys" updated to the
+      mint reality; terminal **verdict rung** documented (await in-flight →
+      L1 → L3 → classifier verdict; fatal only on a `dead` verdict).
+    - §5.3: 2026-08-15 withholding record kept + dated; new 2026-12-05
+      update (full mint on `evs-diegohb`, withholding is
+      account/session-dependent, canary fired — L1 first rung).
+    - §8: rewritten from the [PLANNED] two-tier sketch to the implemented
+      rule set (tier-1 incl. OSID raise with remedy, PSIDTS waiver
+      semantics, capture-gate accept-condition, binding-aware `isActive`,
+      SDK wire surface = full routable header, classifier-only liveness)
+      with `src/auth/cookie-policy.ts` named as the executable authority.
+    - §9: both RotateCookies canary rows updated to the post-validation
+      state (withholding account-dependent; mint canary FIRED 2026-12-05).
+    - OpenSpec delta: openspec/changes/adapt-auth-2026-11/specs/auth/spec.md
+      (MODIFIED: validator two-tier gate, ensureSession arming, SDK cookie
+      selection, captureLogin gate, recovery rung, keepalive; ADDED: cookie
+      policy module, L1 rotation client) + tasks.md; main specs untouched
+      (deltas flow from changes).
+    - New doc-pointer invariant: tests/auth-regression/
+      invariant-post-nov-fixtures.test.ts gains a block asserting the
+      lifecycle doc still records the 2026-12-05 ablation and names the
+      policy module + this change id — keeps the canonical doc from
+      silently dropping the rule the post-Nov fixtures encode.
+    - Gate repair (found while verifying this slice): AUTH_SENSITIVE_PATHS
+      lacked a trailing newline, and the gate's `while read` loop silently
+      dropped a final newline-less line — `docs/auth-cookie-lifecycle.md`
+      was listed in the file but never made it into the pathspec list, so
+      doc-only changes were not actually gated. Newline added; the gate now
+      sees the doc as an auth-sensitive path (verified: this change's diff
+      trips CHANGED_AUTH_FILES and passes on the tests/auth-regression
+      co-presence branch).
+    - Invariant coverage: tests/auth-regression/
+      invariant-post-nov-fixtures.test.ts (doc-pointer block); all
+      T1–T7 invariant files re-run unchanged.
+  - Review-fixes sub-entry (post-implementation three-axis code review of
+    `841a3ed...HEAD`, 2026-12-05; branch `review/fixes`):
+    - Finding (a)① — BEHAVIOR FIX: the status `isActive` expiry gate
+      (`src/infrastructure/storage.ts`) is now policy-aware like its
+      `validateCookies` half. It weighs only rows whose freshness the policy
+      requires — tier-1 `__Secure-1PSID`/`SID` ALWAYS, `__Secure-1PSIDTS`
+      ONLY while `secondaryBindingIsLive(rows)` is false (a waived PSIDTS's
+      expiry is irrelevant) — and requires EVERY freshness-required row
+      unexpired (earliest-expiry semantics: one expired required row vetoes
+      even when a fresher sibling would mask it in the old max-over-rows).
+      Consequences: an expired-PSIDTS jar under a live binding is no longer
+      deactivated behind the validator's back; an expired PSIDTS with a dead
+      binding (e.g. an expired OSID anchor — `validateCookies` passes it,
+      being presence-only) is now vetoed by the gate itself;
+      session-scoped rows (`expires <= 0`/absent) keep the
+      null-means-active semantics; `getCookieExpiryTimestamp` (the status
+      DISPLAY date) untouched. Disclosed re-pin: a jar whose PSID/SID
+      expired while a fresh PSIDTS masked the old max now reports inactive
+      (policy-correct — tier-1 identity freshness is always required).
+      Tests: tests/infrastructure/storage.test.ts ("status expiry is
+      policy-aware" block: waived-but-expired-PSIDTS ⇒ active;
+      expired-PSIDTS-with-dead-binding ⇒ inactive; expired-PSID-under-live-
+      binding ⇒ inactive).
+    - Standards — L1 ladder head consolidated: new `attemptL1`
+      (`src/auth/rotation-client.ts`) owns try-rotate → degrade a
+      contract-violating throw to a typed `RotationRequestError` result →
+      mint/guard/failure-set browser fall-through decision (routing through
+      `browserFallbackWorthy`). The four near-verbatim copies in
+      `CookieSession.refresh`, `RecoveryRung.recover`, `runRefresh`, and
+      `SessionKeepalive.tick` collapse onto it; each site keeps its own
+      post-ladder logic (cooldown records, baseline updates, re-arm,
+      recovery's classifier follow-through). Recovery's delegating
+      `browserWorthy` middle man and its local `RotationClientFailure` type
+      are deleted. No behavior change: per-site log wording and the degrade
+      messages stay byte-identical (labels "Manual refresh"/"Keepalive"/
+      "Recovery"/"Refresh runner"); the demotion/single-flight/
+      await-rotation/keepalive-baseline invariants and the refresh-runner,
+      keepalive, recovery, cookie-session suites pass UNCHANGED — they drive
+      public seams only, so no assertion moved.
+    - Standards — capture-gate mirror merged: `captureSatisfied` +
+      `missingCaptureRequirements` (`src/auth/cookie-session.ts`) became ONE
+      `captureGate(cookies) -> {ok, missing}`; `ok` drives the accept
+      decision, `missing` feeds the deadline guidance (labels
+      byte-identical). `invariant-capture-integrity` and
+      tests/auth/cookie-session.test.ts pass unchanged.
+    - Finding (b)① — HTTP-400 semantics documented + pinned: the 400
+      branch resolves to a flag-less `{rotated:false}` (wire drift — the
+      endpoint rejected this client's payload contract), and
+      `browserFallbackWorthy` deliberately excludes it from the L3 trigger
+      set: a browser page load cannot repair a contract change, and live
+      sessions are protected by recovery's classifier verdict rung;
+      2xx-`withheld` IS fallback-worthy (the validated resurrect path may
+      still apply). `browserFallbackWorthy`'s docstring states the ruling;
+      tests/auth-regression/invariant-rotation-client.test.ts pins it
+      ("HTTP 400 … deliberately NOT browser-fallback-worthy": flag-less ⇒
+      false, withheld/definitive/ineligible/error ⇒ true,
+      rateLimited/inFlight guards ⇒ false).
+    - DEFERRED (Standards smell, disclosed): discriminated-union
+      `RotationResult`. Rationale: a high-churn type change across 4 call
+      sites plus the auth test suite, in the highest-regression-risk area;
+      the result contract is already pinned by tests + docstring. Revisit
+      only when a next auth change touches `RotationResult` anyway.
+    - AGENTS.md: new "Carve-outs (review rulings 2026-12-05, spec #38)"
+      block in the auth hard rules: cookie-name selection is sanctioned for
+      the RotateCookies OUTBOUND request composition / merge-selection only
+      (this doc §5.1; stored jars remain never name-filtered), and the
+      `src/infrastructure/storage.ts` → `src/auth/cookie-policy.ts`
+      layering import is ruled deliberate (single-authority; the policy
+      module must stay free of io/network imports for it to hold).
+    - Invariant coverage: tests/auth-regression/
+      invariant-rotation-client.test.ts (new 400 non-fallback pin);
+      invariant-rotation-demotion, invariant-rotation-single-flight,
+      invariant-await-rotation, invariant-keepalive-baseline,
+      invariant-capture-integrity re-run unchanged; full suite
+      1309 tests — 1307 pass / 2 skip / 0 fail (base 1305: 1303/2/0).
 
 - **2026-08-15** — initial version. Embeds the 2026-08-15 ablation study
   (validated): PSIDTS as sole individually-required cookie, PSIDTS

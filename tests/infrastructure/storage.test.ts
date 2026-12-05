@@ -19,6 +19,8 @@ afterEach(() => {
 
 function makeValidCookies(): Cookie[] {
   const farFuture = Math.floor(Date.now() / 1000) + 365 * 24 * 60 * 60;
+  // Tier-1-valid modern jar (spec #38): PSID + PSIDTS + SID + host-only OSID
+  // @ gemini.google.com.
   return [
     {
       name: "__Secure-1PSID",
@@ -34,6 +36,26 @@ function makeValidCookies(): Cookie[] {
       name: "__Secure-1PSIDTS",
       value: "test-psidts-value",
       domain: ".google.com",
+      path: "/",
+      expires: farFuture,
+      httpOnly: true,
+      secure: true,
+      sameSite: "Lax",
+    },
+    {
+      name: "SID",
+      value: "test-sid-value",
+      domain: ".google.com",
+      path: "/",
+      expires: farFuture,
+      httpOnly: true,
+      secure: true,
+      sameSite: "Lax",
+    },
+    {
+      name: "OSID",
+      value: "test-osid-value",
+      domain: "gemini.google.com",
       path: "/",
       expires: farFuture,
       httpOnly: true,
@@ -81,9 +103,11 @@ describe("CookieStorage", () => {
     await storage.save("test-profile", cookies);
 
     const loaded = await storage.load("test-profile");
-    expect(loaded).toHaveLength(2);
+    expect(loaded).toHaveLength(4);
     expect(loaded[0].name).toBe("__Secure-1PSID");
     expect(loaded[1].name).toBe("__Secure-1PSIDTS");
+    expect(loaded[2].name).toBe("SID");
+    expect(loaded[3].name).toBe("OSID");
   });
 
   test("throws when loading non-existent profile", async () => {
@@ -257,6 +281,26 @@ describe("ProfileManager", () => {
         secure: true,
         sameSite: "Lax",
       },
+      {
+        name: "SID",
+        value: "sid",
+        domain: ".google.com",
+        path: "/",
+        expires: -1,
+        httpOnly: true,
+        secure: true,
+        sameSite: "Lax",
+      },
+      {
+        name: "OSID",
+        value: "osid",
+        domain: "gemini.google.com",
+        path: "/",
+        expires: -1,
+        httpOnly: true,
+        secure: true,
+        sameSite: "Lax",
+      },
     ];
     await storage.save("session", sessionCookies);
 
@@ -276,6 +320,122 @@ describe("ProfileManager", () => {
     await manager.create("def");
     const status = await manager.getStatus("def");
     expect(status.isDefault).toBe(true);
+  });
+
+  // Binding-aware isActive (spec #38, ticket #41): active requires the tier-1
+  // set (PSID + SID + host-only OSID @ gemini.google.com) and PSIDTS presence
+  // or a live secondary binding — replacing the name-only PSID+PSIDTS check.
+  test("status is binding-aware: PSIDTS-less jar with a live OSID binding is active", async () => {
+    const storage = new CookieStorage();
+    const mgr = new ProfileManager(storage);
+    const jar = makeValidCookies().filter((c) => c.name !== "__Secure-1PSIDTS");
+    await storage.save("binding-live", jar);
+
+    const status = await mgr.getStatus("binding-live");
+    expect(status.isActive).toBe(true);
+  });
+
+  test("status is binding-aware: expired binding rows without PSIDTS are inactive", async () => {
+    const storage = new CookieStorage();
+    const mgr = new ProfileManager(storage);
+    const past = Math.floor(Date.now() / 1000) - 3600;
+    // Identity rows (PSID, SID) stay far-future so binding expiry is the only
+    // inactivity cause; the OSID anchor expired and there is no PSIDTS.
+    const jar = makeValidCookies()
+      .filter((c) => c.name !== "__Secure-1PSIDTS")
+      .map((c) => (c.name === "OSID" ? { ...c, expires: past } : c));
+    await storage.save("binding-expired", jar);
+
+    const status = await mgr.getStatus("binding-expired");
+    expect(status.isActive).toBe(false);
+  });
+
+  test("status is binding-aware: a jar missing the tier-1 OSID row is inactive", async () => {
+    const storage = new CookieStorage();
+    const mgr = new ProfileManager(storage);
+    const jar = makeValidCookies().filter((c) => c.name !== "OSID");
+    await storage.save("no-osid", jar);
+
+    const status = await mgr.getStatus("no-osid");
+    expect(status.isActive).toBe(false);
+  });
+
+  test("status is binding-aware: the legacy name-only PSID+PSIDTS jar is inactive", async () => {
+    const storage = new CookieStorage();
+    const mgr = new ProfileManager(storage);
+    const farFuture = Math.floor(Date.now() / 1000) + 365 * 24 * 60 * 60;
+    await storage.save("legacy", [
+      { name: "__Secure-1PSID", value: "p", domain: ".google.com", path: "/", expires: farFuture, httpOnly: true, secure: true, sameSite: "Lax" },
+      { name: "__Secure-1PSIDTS", value: "t", domain: ".google.com", path: "/", expires: farFuture, httpOnly: true, secure: true, sameSite: "Lax" },
+    ]);
+
+    const status = await mgr.getStatus("legacy");
+    expect(status.isActive).toBe(false);
+  });
+
+  // Policy-aware isActive expiry gate (review rulings 2026-12-05, spec #38):
+  // the freshness check weighs only rows the policy requires — PSID/SID
+  // always, PSIDTS only while the secondary binding is NOT live
+  // (cookie-policy.ts secondaryBindingIsLive, the same predicate
+  // validateCookies consults); session-scoped rows (expires <= 0) stay
+  // null-means-active.
+  test("status expiry is policy-aware: an expired PSIDTS under a live binding stays active", async () => {
+    const storage = new CookieStorage();
+    const mgr = new ProfileManager(storage);
+    const past = Math.floor(Date.now() / 1000) - 3600;
+    const farFuture = Math.floor(Date.now() / 1000) + 365 * 24 * 60 * 60;
+    // PSID/SID session-scoped (never expiry-weighed), PSIDTS expired but
+    // WAIVED by the live OSID binding: the validator accepts this jar, so
+    // the expiry gate must not veto it either.
+    await storage.save("waived-expired-psidts", [
+      { name: "__Secure-1PSID", value: "p", domain: ".google.com", path: "/", expires: -1, httpOnly: true, secure: true, sameSite: "Lax" },
+      { name: "__Secure-1PSIDTS", value: "t", domain: ".google.com", path: "/", expires: past, httpOnly: true, secure: true, sameSite: "Lax" },
+      { name: "SID", value: "s", domain: ".google.com", path: "/", expires: -1, httpOnly: true, secure: true, sameSite: "Lax" },
+      { name: "OSID", value: "o", domain: "gemini.google.com", path: "/", expires: farFuture, httpOnly: true, secure: true, sameSite: "Lax" },
+    ]);
+
+    const status = await mgr.getStatus("waived-expired-psidts");
+    expect(status.isActive).toBe(true);
+  });
+
+  test("status expiry is policy-aware: an expired PSIDTS without a live binding is inactive", async () => {
+    const storage = new CookieStorage();
+    const mgr = new ProfileManager(storage);
+    const past = Math.floor(Date.now() / 1000) - 3600;
+    const farFuture = Math.floor(Date.now() / 1000) + 365 * 24 * 60 * 60;
+    // Identity rows stay far-future so the PSIDTS expiry is the ONLY
+    // inactivity cause. The OSID anchor is present-but-expired, so the
+    // secondary binding is NOT live, the PSIDTS is required, and its expired
+    // freshness vetoes — validateCookies alone cannot catch this (its
+    // PSIDTS/OSID checks are presence-only), which is exactly why the expiry
+    // gate must be policy-aware.
+    await storage.save("expired-psidts-no-binding", [
+      { name: "__Secure-1PSID", value: "p", domain: ".google.com", path: "/", expires: farFuture, httpOnly: true, secure: true, sameSite: "Lax" },
+      { name: "__Secure-1PSIDTS", value: "t", domain: ".google.com", path: "/", expires: past, httpOnly: true, secure: true, sameSite: "Lax" },
+      { name: "SID", value: "s", domain: ".google.com", path: "/", expires: farFuture, httpOnly: true, secure: true, sameSite: "Lax" },
+      { name: "OSID", value: "o", domain: "gemini.google.com", path: "/", expires: past, httpOnly: true, secure: true, sameSite: "Lax" },
+    ]);
+
+    const status = await mgr.getStatus("expired-psidts-no-binding");
+    expect(status.isActive).toBe(false);
+  });
+
+  test("status expiry is policy-aware: an expired PSID deactivates even when a live binding waives PSIDTS", async () => {
+    const storage = new CookieStorage();
+    const mgr = new ProfileManager(storage);
+    const past = Math.floor(Date.now() / 1000) - 3600;
+    const farFuture = Math.floor(Date.now() / 1000) + 365 * 24 * 60 * 60;
+    // PSID freshness is ALWAYS required (tier-1 identity row): a future
+    // PSIDTS must not mask its expiry in the max.
+    await storage.save("expired-psid-live-binding", [
+      { name: "__Secure-1PSID", value: "p", domain: ".google.com", path: "/", expires: past, httpOnly: true, secure: true, sameSite: "Lax" },
+      { name: "__Secure-1PSIDTS", value: "t", domain: ".google.com", path: "/", expires: farFuture, httpOnly: true, secure: true, sameSite: "Lax" },
+      { name: "SID", value: "s", domain: ".google.com", path: "/", expires: farFuture, httpOnly: true, secure: true, sameSite: "Lax" },
+      { name: "OSID", value: "o", domain: "gemini.google.com", path: "/", expires: farFuture, httpOnly: true, secure: true, sameSite: "Lax" },
+    ]);
+
+    const status = await mgr.getStatus("expired-psid-live-binding");
+    expect(status.isActive).toBe(false);
   });
 
   test("getAllStatuses returns all profile statuses", async () => {

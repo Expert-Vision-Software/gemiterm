@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <TestingBaseline>
     <Metadata>
-        <LastUpdated>2026-09-14T00:00:00Z</LastUpdated>
-        <BaselineId>BL-001</BaselineId>
+        <LastUpdated>2026-12-05T00:40:00Z</LastUpdated>
+        <BaselineId>BL-002</BaselineId>
         <Framework>Bun test (TypeScript CLI)</Framework>
-        <Platform>win32 (builds captured for both linux + windows targets)</Platform>
+        <Platform>linux x64 (builds captured for both linux + windows targets)</Platform>
     </Metadata>
 
     <Unit>
@@ -12,14 +12,15 @@
         <CoverageTool>bun builtin (--coverage)</CoverageTool>
         <Command>bun test tests/unit --coverage</Command>
         <TestFiles>4</TestFiles>
-        <Passed>103</Passed>
+        <Passed>100</Passed>
         <Failed>0</Failed>
         <Skipped>0</Skipped>
-        <Total>103</Total>
-        <Duration>251.00</Duration>
+        <Total>100</Total>
+        <Duration>80.00</Duration>
         <Coverage>
-            <LineRate>82.74</LineRate>
+            <LineRate>66.21</LineRate>
         </Coverage>
+        <Note>Tier coverage 82.74 → 66.21 vs BL-001: the post-Nov auth modules (src/auth/cookie-policy.ts, rotation-client.ts, etc.) are covered by tests/auth/ + tests/auth-regression/, which the unit-tier command does not include; full-suite line rate 89.62 (2026-12-05 eval).</Note>
     </Unit>
 
     <Integration>
@@ -31,11 +32,11 @@
         <Failed>0</Failed>
         <Skipped>0</Skipped>
         <Total>226</Total>
-        <Duration>941.00</Duration>
+        <Duration>271.00</Duration>
         <Coverage>
-            <LineRate>82.00</LineRate>
+            <LineRate>68.38</LineRate>
         </Coverage>
-        <Note>tests/auth-regression/ invariants run via the full suite (bun test --isolate), not this command</Note>
+        <Note>Tier coverage 82.00 → 68.38 vs BL-001, same cause as the Unit note. tests/auth-regression/ invariants run via the full suite (bun test --isolate), not this command.</Note>
     </Integration>
 
     <Smoke>
@@ -47,35 +48,36 @@
         <Failed>0</Failed>
         <Skipped>0</Skipped>
         <Total>21</Total>
-        <Duration>694.00</Duration>
+        <Duration>209.00</Duration>
         <Coverage>
             <LineRate>100.00</LineRate>
         </Coverage>
+        <Note>Coverage carried from BL-001; Bun 1.4.4 emits no coverage table for this tier (baseline captured under 1.3.14).</Note>
     </Smoke>
 
     <Gates>
         <Typecheck>tsc --noEmit — exit 0</Typecheck>
         <LintMediation>OK: no forbidden node:fs / node:path / node:os imports in src/</LintMediation>
-        <AuthGate>PASS (no auth-sensitive changes)</AuthGate>
+        <AuthGate>PASS (auth-sensitive changes covered by tests/auth-regression/ updates)</AuthGate>
     </Gates>
 
     <Build>
         <Status>Success</Status>
-        <BuildTimeLinuxSeconds>0.42</BuildTimeLinuxSeconds>
-        <BuildTimeWindowsSeconds>0.51</BuildTimeWindowsSeconds>
+        <BuildTimeLinuxSeconds>0.32</BuildTimeLinuxSeconds>
+        <BuildTimeWindowsSeconds>0.56</BuildTimeWindowsSeconds>
         <OutputDirectory>./dist</OutputDirectory>
         <FileCount>2</FileCount>
-        <TotalSizeMB>185.13</TotalSizeMB>
+        <TotalSizeMB>215.88</TotalSizeMB>
         <CriticalFiles>
             <File>
                 <Name>gemiterm (linux, bun-linux-x64)</Name>
-                <SizeKB>92890.12</SizeKB>
-                <SizeGzippedKB>36205.74</SizeGzippedKB>
+                <SizeKB>107530.17</SizeKB>
+                <SizeGzippedKB>50619.22</SizeGzippedKB>
             </File>
             <File>
                 <Name>gemiterm.exe (windows, bun-windows-x64)</Name>
-                <SizeKB>96687.50</SizeKB>
-                <SizeGzippedKB>38862.23</SizeGzippedKB>
+                <SizeKB>113536.00</SizeKB>
+                <SizeGzippedKB>53447.67</SizeGzippedKB>
             </File>
         </CriticalFiles>
         <LintWarnings>0</LintWarnings>
@@ -93,7 +95,8 @@
 
     <FlakyTests>
         <Test>
-            <Name>None</Name>
+            <Name>tests/auth/cookie-session.test.ts — "createCookieSession factory &gt; wires real collaborators; probe path loads jar and delegates to the probe client"</Name>
+            <Detail>Drives live ~1 MB fetches to the real app host; timed out at its 30 s budget under load (observed 2026-12-05 on the rebased integration branch). Passes in isolation (40/40, 4.8 s). Pre-existing; exceeded bun's 5 s default on the clean base before the auth rewrite (T3 report).</Detail>
         </Test>
     </FlakyTests>
 
@@ -104,14 +107,20 @@
     </KnownErrors>
 
     <Dependencies>
-        <Runtime>Bun >= 1.0.0 (observed 1.3.14)</Runtime>
+        <Runtime>Bun >= 1.0.0 (observed 1.4.4 — toolchain drift since BL-001/1.3.14 explains the binary-size deltas below; like-for-like build on the identical tree: +0.015%)</Runtime>
         <PrimaryTestFramework>bun test</PrimaryTestFramework>
         <CoverageTool>bun builtin --coverage</CoverageTool>
-        <BuildTooling>bun build --compile (scripts/build.ts, profiles: linux/windows)</BuildTooling>
+        <BuildTooling>bun build --compile (scripts/build.ts, positional profiles: default/linux/windows/release)</BuildTooling>
         <Gates>tsc --noEmit; bash scripts/lint-path-mediation.sh; bash scripts/check-auth-gate.sh</Gates>
     </Dependencies>
 
     <Changelog>
+        <Entry>
+            <BaselineId>BL-002</BaselineId>
+            <Date>2026-12-05</Date>
+            <Changes>Full suite 1309 tests: 1307 pass / 2 skip / 0 fail across 93 files (tiers: unit 100, integration 226, smoke 21). Thresholds crossed: test count +20.0% (additive; post-Nov auth adaptation #38–#46 + review fixes); artifact size linux raw +15.7% / linux gz +39.8% / windows gz +40.7% — attributed to Bun 1.3.14 → 1.4.4 toolchain drift (like-for-like build of the identical tree: +0.015%); unit-tier coverage 82.74 → 66.21 and integration-tier 82.00 → 68.38 — new auth modules covered by tests/auth/ + tests/auth-regression/ (full-suite line rate 89.62), not the tier commands; windows build time 0.51 → 0.56 s (+9.8%, under threshold). Known flaky test recorded.</Changes>
+            <Reason>User-approved BL-002 after the post-Nov Google auth adaptation (spec #38, tickets #39–#46, decisions #47/#48, review fix wave); captures additive test growth and toolchain drift</Reason>
+        </Entry>
         <Entry>
             <BaselineId>BL-001</BaselineId>
             <Date>2026-09-14</Date>

@@ -10,14 +10,22 @@ import {
   setDefaultProfileName,
   listProfiles,
 } from "./config.ts";
+import { missingRequiredCookies, secondaryBindingIsLive } from "../auth/cookie-policy.ts";
+import { PSID_COOKIE_NAME, PSIDTS_COOKIE_NAME, SID_COOKIE_NAME } from "../auth/auth-constants.ts";
 
 interface StorageState {
   cookies: Cookie[];
 }
 
+// Binding-aware status gate (spec #38, ticket #41), routed through the shared
+// policy module so status cannot drift from the validator: active = the
+// tier-1 set (__Secure-1PSID + SID + host-only OSID @ gemini.google.com) is
+// present AND (__Secure-1PSIDTS present OR the secondary binding is live).
+// missingRequiredCookies encodes exactly that conjunction when storage rows
+// are passed (row/domain-aware OSID, liveness-aware PSIDTS waiver).
 function validateCookies(cookies: Cookie[]): boolean {
   const names = new Set(cookies.map((c) => c.name));
-  return names.has("__Secure-1PSID") && names.has("__Secure-1PSIDTS");
+  return missingRequiredCookies(names, cookies).size === 0;
 }
 
 function getCookieExpiryTimestamp(cookies: Cookie[]): number | null {
@@ -34,6 +42,39 @@ function getCookieExpiryTimestamp(cookies: Cookie[]): number | null {
     }
   }
   return maxExpiry;
+}
+
+// The isActive expiry gate is policy-aware (review rulings 2026-12-05,
+// spec #38 finding (a)①): it weighs only rows whose freshness the policy
+// actually requires (cookie-policy.ts — the same authority validateCookies
+// consults, so the two gates cannot contradict each other):
+//   - the tier-1 identity rows `__Secure-1PSID` and `SID` ALWAYS,
+//   - `__Secure-1PSIDTS` rows ONLY while `secondaryBindingIsLive(rows)` is
+//     false — a waived PSIDTS's expiry is irrelevant.
+// The gate returns the EARLIEST expiry among those rows: every
+// freshness-required row must be unexpired, so one expired required row
+// vetoes even when a fresher sibling would mask it in a max. Session-scoped
+// rows (expires <= 0 / absent) never weigh in, and a jar with no
+// expiry-bearing required row at all returns null — the existing
+// null-means-active semantics. `getCookieExpiryTimestamp` (the status
+// DISPLAY date) stays untouched — this gate decides active/inactive only.
+function policyRequiredExpiryMs(cookies: Cookie[]): number | null {
+  const psidtsRequired = !secondaryBindingIsLive(cookies);
+  let earliestRequired: number | null = null;
+  for (const cookie of cookies) {
+    const freshnessRequired =
+      cookie.name === PSID_COOKIE_NAME ||
+      cookie.name === SID_COOKIE_NAME ||
+      (cookie.name === PSIDTS_COOKIE_NAME && psidtsRequired);
+    if (!freshnessRequired || !(cookie.expires > 0)) {
+      continue;
+    }
+    const ms = cookie.expires * 1000;
+    if (earliestRequired === null || ms < earliestRequired) {
+      earliestRequired = ms;
+    }
+  }
+  return earliestRequired;
 }
 
 export class CookieStorage {
@@ -145,7 +186,7 @@ export class ProfileManager {
     try {
       const cookies = await this.cookieStorage.load(name);
       const hasValidCookies = validateCookies(cookies);
-      const expiresMs = getCookieExpiryTimestamp(cookies);
+      const expiresMs = policyRequiredExpiryMs(cookies);
       const isActive = hasValidCookies && (expiresMs === null || expiresMs > Date.now());
       let expiresAt: string | null = null;
       if (expiresMs !== null) {

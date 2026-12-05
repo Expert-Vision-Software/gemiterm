@@ -2,6 +2,7 @@ import type { Logger } from "../infrastructure/logger.ts";
 import type { Cookie } from "../core/types.ts";
 import type { CookieStore } from "./cookie-store.ts";
 import { BrowserRefresher } from "./browser-refresher.ts";
+import { attemptL1, type RotationClient } from "./rotation-client.ts";
 import { PSIDTS_COOKIE_NAME } from "./auth-constants.ts";
 import { findRoutableCookieValue } from "./cookie-validation.ts";
 import type { RotationCooldownSeam } from "./rotation-cooldown.ts";
@@ -14,6 +15,9 @@ export interface SessionKeepaliveOptions {
 
 export interface SessionKeepaliveDeps {
   cookieStore: Pick<CookieStore, "load">;
+  // L1 (spec #38, ticket #45): the fast HTTP RotateCookies rung, attempted
+  // before the browser rung. The shared instance from createCookieSession.
+  rotationClient: Pick<RotationClient, "rotate">;
   refresher: Pick<BrowserRefresher, "rotatePsidts">;
   cooldown: RotationCooldownSeam;
   logger: Logger;
@@ -88,6 +92,40 @@ export class SessionKeepalive {
       if (!this.deps.cooldown.canRotate(this.profile, now)) {
         this.deps.logger.debug(
           `Keepalive tick suppressed for profile '${this.profile}': within the shared rotation floor window`,
+        );
+        return;
+      }
+
+      // L1 first (spec #38, ticket #45, decision D1) via the shared ladder
+      // head: the fast HTTP mint runs inside the existing cooldown + fast-
+      // path gates; the browser engine is the fallback rung and fires only
+      // on the shared L1 failure set. Routine staleness never opens a
+      // browser; a contract-violating throw degrades inside attemptL1 to
+      // "L1 failed" (recovery precedent).
+      const { l1, runBrowser } = await attemptL1(() => this.deps.rotationClient.rotate(this.profile), {
+        profile: this.profile,
+        label: "Keepalive",
+        onThrow: (err) => {
+          this.deps.logger.warn(
+            `Keepalive L1 rung threw for profile '${this.profile}': ${err}; falling back to the browser rung`,
+          );
+        },
+      });
+
+      if (l1.rotated) {
+        this.lastObservedBaseline = await this.resolvePostRotationBaseline(l1.minted);
+        this.lastRotationTime = now;
+        this.deps.cooldown.record(this.profile, now);
+        this.deps.logger.info(`Keepalive rotation complete for profile '${this.profile}' (L1 RotateCookies mint)`);
+        return;
+      }
+
+      if (!runBrowser) {
+        // rateLimited (a rotation just landed — the fresh mtime proves it) or
+        // inFlight (another caller owns this process's POST): nothing to do
+        // this tick, and no browser to open.
+        this.deps.logger.debug(
+          `Keepalive tick skipped for profile '${this.profile}': L1 rotation recently handled or in flight; rescheduling`,
         );
         return;
       }

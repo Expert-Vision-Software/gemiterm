@@ -6,7 +6,7 @@
 // side-write.
 import { describe, test, expect, beforeEach, afterEach, mock } from "bun:test";
 import { CookieStore } from "../../src/auth/cookie-store.ts";
-import { deadJar, freshFullJar } from "./fixtures.ts";
+import { deadJar, postNovFullJar } from "./fixtures.ts";
 import {
   TEST_DIR,
   setupIsolation,
@@ -24,7 +24,7 @@ const STALE_MTIME = () => new Date(Date.now() - 45 * 60 * 1000);
 describe("auth-regression: findProfileForConversation stale-aware second pass", () => {
   test("returns the stale-armed profile when its rotation lands and owns the conversation", async () => {
     const store = new CookieStore();
-    await store.saveFullJar("stale", freshFullJar());
+    await store.saveFullJar("stale", postNovFullJar());
 
     let rotationLanded = false;
     const profileHasConversation = mock(async (profile: string, _cid: string) => {
@@ -52,7 +52,7 @@ describe("auth-regression: findProfileForConversation stale-aware second pass", 
 
     const timer = setTimeout(async () => {
       rotationLanded = true;
-      await store.saveFullJar("stale", withPsidts(freshFullJar(), `rotated-${Date.now()}`));
+      await store.saveFullJar("stale", withPsidts(postNovFullJar(), `rotated-${Date.now()}`));
     }, 20);
 
     const owner = await session.findProfileForConversation("c_x");
@@ -65,8 +65,8 @@ describe("auth-regression: findProfileForConversation stale-aware second pass", 
 
   test("live pass keeps priority over a stale-armed owner", async () => {
     const store = new CookieStore();
-    await store.saveFullJar("live", freshFullJar());
-    await store.saveFullJar("stale", freshFullJar());
+    await store.saveFullJar("live", postNovFullJar());
+    await store.saveFullJar("stale", postNovFullJar());
 
     const profileHasConversation = mock(async (profile: string, _cid: string) => {
       if (profile === "live") return true;
@@ -103,7 +103,7 @@ describe("auth-regression: findProfileForConversation stale-aware second pass", 
 
   test("returns null when no live pass nor stale-armed pass owns the conversation", async () => {
     const store = new CookieStore();
-    await store.saveFullJar("stale", freshFullJar());
+    await store.saveFullJar("stale", postNovFullJar());
 
     const profileHasConversation = mock(async () => false);
 
@@ -136,8 +136,8 @@ describe("auth-regression: findProfileForConversation stale-aware second pass", 
 describe("auth-regression: findProfileForConversation cold-invocation arming", () => {
   test("arms un-armed configured profiles itself and resolves the stale owner after rotation lands", async () => {
     const store = new CookieStore();
-    await store.saveFullJar("live", freshFullJar());
-    await store.saveFullJar("stale", freshFullJar());
+    await store.saveFullJar("live", postNovFullJar());
+    await store.saveFullJar("stale", postNovFullJar());
 
     let rotationLanded = false;
     const profileHasConversation = mock(async (profile: string, _cid: string) => {
@@ -166,7 +166,7 @@ describe("auth-regression: findProfileForConversation cold-invocation arming", (
 
     const timer = setTimeout(async () => {
       rotationLanded = true;
-      await store.saveFullJar("stale", withPsidts(freshFullJar(), `rotated-${Date.now()}`));
+      await store.saveFullJar("stale", withPsidts(postNovFullJar(), `rotated-${Date.now()}`));
     }, 20);
 
     const owner = await session.findProfileForConversation("c_x");
@@ -181,8 +181,8 @@ describe("auth-regression: findProfileForConversation cold-invocation arming", (
 
   test("pass 1 hit on a cold invocation observes zero added cost (no arming, no spawns)", async () => {
     const store = new CookieStore();
-    await store.saveFullJar("live", freshFullJar());
-    await store.saveFullJar("stale", freshFullJar());
+    await store.saveFullJar("live", postNovFullJar());
+    await store.saveFullJar("stale", postNovFullJar());
 
     const profileHasConversation = mock(async (profile: string, _cid: string) => profile === "live");
     const spawnRefreshRunner = mock(async () => {});
@@ -216,7 +216,7 @@ describe("auth-regression: findProfileForConversation cold-invocation arming", (
   test("skips a profile whose jar fails validation without aborting routing for the others", async () => {
     const store = new CookieStore();
     await store.saveFullJar("broken", deadJar());
-    await store.saveFullJar("stale", freshFullJar());
+    await store.saveFullJar("stale", postNovFullJar());
 
     let rotationLanded = false;
     const profileHasConversation = mock(async (profile: string, _cid: string) => {
@@ -243,7 +243,7 @@ describe("auth-regression: findProfileForConversation cold-invocation arming", (
 
     const timer = setTimeout(async () => {
       rotationLanded = true;
-      await store.saveFullJar("stale", withPsidts(freshFullJar(), `rotated-${Date.now()}`));
+      await store.saveFullJar("stale", withPsidts(postNovFullJar(), `rotated-${Date.now()}`));
     }, 20);
 
     const owner = await session.findProfileForConversation("c_x");
