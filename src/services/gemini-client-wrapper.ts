@@ -101,16 +101,24 @@ export class GeminiClientService {
     this.profileCookieLoader = profileCookieLoader;
     this.profileName = profileName;
     this.deps = (typeof _deps === "object" ? _deps : null) ?? getRealDeps();
-    this.client = new this.deps.Gemini({ secure_1psid: config.secure1psid, timeout: 300_000, autoClose: false });
     // Full gemini-routable wire surface (spec #38, ticket #41): the SDK sends
     // one Cookie header per request built from this map, so every row routable
-    // to the app host must be present — not just PSID(+PSIDTS).
+    // to the app host must be present — not just PSID(+PSIDTS). The typed
+    // `cookies` constructor option (gemini-web-sdk 3.0.0) takes the whole map
+    // at construction; `secure_1psid` stays as the SDK's documented fallback.
+    const cookies: Record<string, string> = {};
     for (const row of config.routableCookies ?? []) {
-      this.client.cookies[row.name] = row.value;
+      cookies[row.name] = row.value;
     }
     if (config.secure1psidts) {
-      this.client.cookies["__Secure-1PSIDTS"] = config.secure1psidts;
+      cookies["__Secure-1PSIDTS"] = config.secure1psidts;
     }
+    this.client = new this.deps.Gemini({
+      secure_1psid: config.secure1psid,
+      cookies,
+      timeout: 300_000,
+      autoClose: false,
+    });
     this.chatMetadata = chatMetadata ?? new ChatMetadataStorage(logger);
   }
 
