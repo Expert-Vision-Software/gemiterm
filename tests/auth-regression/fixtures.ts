@@ -196,6 +196,17 @@ export function noOsidJar(clock: Clock = () => new Date()): Cookie[] {
 }
 
 /**
+ * T7 fallback fixture (ticket #45): postNovFullJar minus `SID`, the one
+ * rotateEligible precondition the full jar cannot lose another way. L1
+ * classifies this jar ineligible WITHOUT any network call, which is exactly
+ * the L1-failure shape whose L3 browser fallback the demotion invariant
+ * drives.
+ */
+export function noSidJarForIneligibleL1(clock: Clock = () => new Date()): Cookie[] {
+  return postNovFullJar(clock).filter((c) => c.name !== "SID");
+}
+
+/**
  * Policy row (spec #38 Solution, conditional PSIDTS) — binding rows
  * (APISID/SAPISID/LSID/OSID) carry past expiries and there is no PSIDTS to
  * fall back on. Under the post-Nov policy this jar FAILS tier-1: PSIDTS is

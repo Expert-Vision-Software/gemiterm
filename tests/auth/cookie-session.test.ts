@@ -9,6 +9,7 @@ import { RotationCooldown } from "../../src/auth/rotation-cooldown.ts";
 import { SessionKeepalive } from "../../src/auth/session-keepalive.ts";
 import { GEMINI_APP_URL } from "../../src/auth/auth-constants.ts";
 import { SessionValidationError, LoginCancelledError, LoginTimeoutError, LoginUnroutableError } from "../../src/core/errors.ts";
+import { RotationRequestError } from "../../src/core/errors.ts";
 import { CookieValidator } from "../../src/auth/cookie-validation.ts";
 import { PlaywrightCliError } from "../../src/services/playwright-cli-driver.ts";
 
@@ -95,6 +96,7 @@ function makeDeps(overrides: Record<string, unknown> = {}) {
     cookieStore: makeStore(GATE_JAR),
     validator: new CookieValidator({ logger: makeLogger() as never }),
     refresher: { rotatePsidts: mock(async () => ({ rotated: false })) },
+    rotationClient: { rotate: mock(async () => ({ rotated: false, ineligible: true })) },
     cooldown: new RotationCooldown(),
     classifier: {
       classify: mock(async () => "live" as const),
@@ -376,7 +378,7 @@ describe("CookieSession delegation", () => {
     expect(deps.classifier.classifyDetailed).toHaveBeenCalledWith("p");
   });
 
-  test("refresh uses the on-disk PSIDTS as baseline", async () => {
+  test("refresh falls back to the browser rung with the on-disk PSIDTS baseline when L1 fails", async () => {
     const rotatePsidts = mock(async (_p: string, baseline: string | null) => {
       expect(baseline).toBe("ts");
       return { rotated: true };
@@ -385,6 +387,56 @@ describe("CookieSession delegation", () => {
     const session = makeSession(deps);
     const result = await session.refresh("p");
     expect(result.rotated).toBe(true);
+    expect(deps.rotationClient.rotate).toHaveBeenCalledTimes(1);
+    expect(rotatePsidts).toHaveBeenCalledTimes(1);
+  });
+
+  test("refresh mints via L1 first; the browser rung is never touched and the cooldown records (decision D1)", async () => {
+    const rotatePsidts = mock(async () => ({ rotated: true }));
+    const deps = makeDeps({
+      refresher: { rotatePsidts },
+      rotationClient: { rotate: mock(async () => ({ rotated: true, minted: [] })) },
+    });
+    const session = makeSession(deps);
+
+    const result = await session.refresh("p");
+
+    expect(result.rotated).toBe(true);
+    expect(deps.rotationClient.rotate).toHaveBeenCalledTimes(1);
+    expect(rotatePsidts).not.toHaveBeenCalled();
+    // Cooldown recorded by the L1 mint: an immediate second refresh is suppressed.
+    const suppressed = await session.refresh("p");
+    expect(suppressed.rotated).toBe(false);
+    expect(deps.rotationClient.rotate).toHaveBeenCalledTimes(1);
+  });
+
+  test.each([
+    ["withheld", { rotated: false, withheld: true }],
+    ["definitive (401)", { rotated: false, definitive: true }],
+    ["error", { rotated: false, error: new RotationRequestError("POST failed") }],
+  ])("refresh falls back to the browser rung on L1 %s", async (_label, l1) => {
+    const rotatePsidts = mock(async () => ({ rotated: true }));
+    const deps = makeDeps({ refresher: { rotatePsidts }, rotationClient: { rotate: mock(async () => l1) } });
+    const session = makeSession(deps);
+
+    const result = await session.refresh("p");
+
+    expect(result.rotated).toBe(true);
+    expect(rotatePsidts).toHaveBeenCalledTimes(1);
+  });
+
+  test("refresh on an L1 rateLimited/inFlight guard resolves { rotated: false } without a browser", async () => {
+    const rotatePsidts = mock(async () => ({ rotated: true }));
+    const deps = makeDeps({
+      refresher: { rotatePsidts },
+      rotationClient: { rotate: mock(async () => ({ rotated: false, rateLimited: true })) },
+    });
+    const session = makeSession(deps);
+
+    const result = await session.refresh("p");
+
+    expect(result).toEqual({ rotated: false });
+    expect(rotatePsidts).not.toHaveBeenCalled();
   });
 
   test("activeProfiles keeps only live profiles", async () => {
@@ -460,36 +512,41 @@ describe("createCookieSession factory", () => {
   );
 });
 
-describe("CookieSession.createKeepalive (fix-3b)", () => {
-  test("factory wires the facade's collaborators and the shared cooldown (both directions)", async () => {
+describe("CookieSession.createKeepalive (fix-3b, L1-first)", () => {
+  test("factory wires the facade's shared rotation client, browser refresher, and cooldown (both directions)", async () => {
     const rotatePsidts = mock(async () => ({ rotated: true }));
-    const deps = makeDeps({ refresher: { rotatePsidts } });
+    const deps = makeDeps({
+      refresher: { rotatePsidts },
+      rotationClient: { rotate: mock(async () => ({ rotated: true, minted: [] })) },
+    });
     const session = makeSession(deps);
 
     const keepalive = session.createKeepalive("p");
     expect(typeof keepalive.start).toBe("function");
     expect(typeof keepalive.stop).toBe("function");
 
+    // The keepalive tick drives the SAME rotation client the facade's
+    // refresh() uses (shared instance), and never the browser rung on a mint.
     await keepalive.tick();
-    expect(rotatePsidts).toHaveBeenCalledTimes(1);
+    expect(deps.rotationClient.rotate).toHaveBeenCalledTimes(1);
+    expect(rotatePsidts).not.toHaveBeenCalled();
 
+    // The keepalive's mint records the shared cooldown → manual refresh is suppressed.
     const suppressed = await session.refresh("p");
     expect(suppressed.rotated).toBe(false);
-    expect(rotatePsidts).toHaveBeenCalledTimes(1);
-
-    const freshKeepalive = session.createKeepalive("p");
-    await freshKeepalive.tick();
-    expect(rotatePsidts).toHaveBeenCalledTimes(1);
+    expect(deps.rotationClient.rotate).toHaveBeenCalledTimes(1);
+    expect(rotatePsidts).not.toHaveBeenCalled();
   });
 });
 
 describe("shared rotation floor (fix-3b)", () => {
-  test("manual refresh 30s after a keepalive rotation resolves { rotated: false } without touching the refresher", async () => {
+  test("manual refresh 30s after a keepalive rotation resolves { rotated: false } without touching either rung", async () => {
     let time = 0;
     const rotatePsidts = mock(async () => ({ rotated: true }));
     const logger = makeLogger();
     const deps = makeDeps({
       refresher: { rotatePsidts },
+      rotationClient: { rotate: mock(async () => ({ rotated: true, minted: [] })) },
       cooldown: new RotationCooldown({ now: () => time }),
       logger,
     });
@@ -497,6 +554,7 @@ describe("shared rotation floor (fix-3b)", () => {
 
     const keepalive = new SessionKeepalive("p", {
       cookieStore: deps.cookieStore,
+      rotationClient: deps.rotationClient,
       refresher: deps.refresher,
       cooldown: deps.cooldown,
       logger,
@@ -504,23 +562,25 @@ describe("shared rotation floor (fix-3b)", () => {
       setInterval: () => ({ unref: () => {} }),
     });
     await keepalive.tick();
-    expect(rotatePsidts).toHaveBeenCalledTimes(1);
+    expect(deps.rotationClient.rotate).toHaveBeenCalledTimes(1);
 
     time += 30_000;
     const result = await session.refresh("p");
 
     expect(result).toEqual({ rotated: false });
-    expect(rotatePsidts).toHaveBeenCalledTimes(1);
+    expect(deps.rotationClient.rotate).toHaveBeenCalledTimes(1);
+    expect(rotatePsidts).toHaveBeenCalledTimes(0);
     const debugMessages = logger.debug.mock.calls.map((c) => String(c[0])).join("\n");
     expect(debugMessages).toContain("suppressed");
   });
 
-  test("keepalive tick 30s after a manual rotation skips the browser and reschedules", async () => {
+  test("keepalive tick 30s after a manual rotation skips both rungs and reschedules", async () => {
     let time = 0;
     const rotatePsidts = mock(async () => ({ rotated: true }));
     const logger = makeLogger();
     const deps = makeDeps({
       refresher: { rotatePsidts },
+      rotationClient: { rotate: mock(async () => ({ rotated: true, minted: [] })) },
       cooldown: new RotationCooldown({ now: () => time }),
       logger,
     });
@@ -528,10 +588,12 @@ describe("shared rotation floor (fix-3b)", () => {
 
     const result = await session.refresh("p");
     expect(result.rotated).toBe(true);
-    expect(rotatePsidts).toHaveBeenCalledTimes(1);
+    expect(deps.rotationClient.rotate).toHaveBeenCalledTimes(1);
+    expect(rotatePsidts).not.toHaveBeenCalled();
 
     const keepalive = new SessionKeepalive("p", {
       cookieStore: deps.cookieStore,
+      rotationClient: deps.rotationClient,
       refresher: deps.refresher,
       cooldown: deps.cooldown,
       logger,
@@ -541,16 +603,16 @@ describe("shared rotation floor (fix-3b)", () => {
     time += 30_000;
     await keepalive.tick();
 
-    expect(rotatePsidts).toHaveBeenCalledTimes(1);
+    expect(deps.rotationClient.rotate).toHaveBeenCalledTimes(1);
+    expect(rotatePsidts).not.toHaveBeenCalled();
     const debugMessages = logger.debug.mock.calls.map((c) => String(c[0])).join("\n");
     expect(debugMessages).toContain("suppressed");
   });
 
-  test("manual refresh after the floor window expires rotates normally", async () => {
+  test("manual refresh after the floor window expires rotates normally (L1 again)", async () => {
     let time = 0;
-    const rotatePsidts = mock(async () => ({ rotated: true }));
     const deps = makeDeps({
-      refresher: { rotatePsidts },
+      rotationClient: { rotate: mock(async () => ({ rotated: true, minted: [] })) },
       cooldown: new RotationCooldown({ now: () => time }),
     });
     const session = makeSession(deps);
@@ -560,6 +622,7 @@ describe("shared rotation floor (fix-3b)", () => {
     const result = await session.refresh("p");
 
     expect(result.rotated).toBe(true);
-    expect(rotatePsidts).toHaveBeenCalledTimes(2);
+    expect(deps.rotationClient.rotate).toHaveBeenCalledTimes(2);
+    expect(deps.refresher.rotatePsidts).not.toHaveBeenCalled();
   });
 });

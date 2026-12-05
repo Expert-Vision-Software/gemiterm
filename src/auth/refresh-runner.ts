@@ -4,6 +4,7 @@ import { Logger } from "../infrastructure/logger.ts";
 import { PlaywrightCliDriver } from "../services/playwright-cli-driver.ts";
 import { CookieStore } from "./cookie-store.ts";
 import { BrowserRefresher } from "./browser-refresher.ts";
+import { RotationClient, browserFallbackWorthy } from "./rotation-client.ts";
 import { PSIDTS_COOKIE_NAME } from "./auth-constants.ts";
 import { findRoutableCookieValue } from "./cookie-validation.ts";
 import { makeRunnerLock, type RunnerLock } from "./refresh-runner-lock.ts";
@@ -70,12 +71,26 @@ export async function spawnDetachedRefreshRunner(profile: string, deps: Detached
 }
 
 export interface RunRefreshDeps {
+  // L1 (spec #38, ticket #45): the fast HTTP RotateCookies rung, attempted
+  // before any browser work. One shared RotationClient/CookieStore instance
+  // with the refresher (the createCookieSession wiring pattern), so the
+  // client's mtime floor and in-process claim see the same jar the L3 rung
+  // persists to.
+  rotationClient: Pick<RotationClient, "rotate">;
   refresher: Pick<BrowserRefresher, "rotatePsidts">;
   cookieStore: Pick<CookieStore, "load">;
   logger: Logger;
   releaseLock?: (profile: string) => Promise<void>;
 }
 
+// L1-first detached refresh (spec #38, ticket #45, decision D1): the
+// browser engine is the FALLBACK rung, so routine staleness never opens a
+// browser. L1 mints ⇒ L3 never runs (only one side may rotate a session's
+// PSIDTS — the D1 race doctrine). L3 fires only on the shared failure set
+// (`browserFallbackWorthy`): ineligible/withheld/definitive/error. Guard
+// shapes (rateLimited/inFlight) end the run quietly. Locking/single-flight
+// semantics are untouched: the lock is acquired by the spawning parent and
+// released in the finally on every path.
 export async function runRefresh(profile: string, deps: RunRefreshDeps): Promise<{ rotated: boolean }> {
   const releaseLock = deps.releaseLock ?? makeRunnerLock().release;
   try {
@@ -87,6 +102,30 @@ export async function runRefresh(profile: string, deps: RunRefreshDeps): Promise
     } catch (err) {
       deps.logger.info(
         `refresh-runner: no stored jar for profile '${profile}' (${err instanceof Error ? err.message : String(err)}); refreshing with null baseline`,
+      );
+    }
+
+    // L1 — best-effort HTTP mint. rotated:false is "no mint", never
+    // signed-out evidence (anti-pattern 3); the client's contract is
+    // never-throw, and a contract violation degrades to "L1 failed" so the
+    // browser rung still gets its chance (recovery.ts precedent).
+    try {
+      const l1 = await deps.rotationClient.rotate(profile);
+      if (l1.rotated) {
+        deps.logger.info(`refresh-runner(${profile}): L1 RotateCookies minted fresh cookies; browser rung skipped`);
+        return { rotated: true };
+      }
+      if (!browserFallbackWorthy(l1)) {
+        // rateLimited (a rotation just landed — the fresh mtime proves it) or
+        // inFlight (another caller owns this process's POST): nothing for a
+        // browser to fix.
+        deps.logger.info(`refresh-runner(${profile}): L1 rotation recently handled or in flight; browser rung skipped`);
+        return { rotated: false };
+      }
+      deps.logger.info(`refresh-runner(${profile}): L1 yielded no mint (ineligible/withheld/definitive/error); falling through to the browser rung`);
+    } catch (err) {
+      deps.logger.warn(
+        `refresh-runner(${profile}): L1 rung threw (${err instanceof Error ? err.message : String(err)}); falling through to the browser rung`,
       );
     }
 
@@ -112,13 +151,15 @@ if (import.meta.main) {
     process.exit(1);
   }
   const logger = new Logger("refresh-runner");
+  const cookieStore = new CookieStore();
   await runRefresh(profile, {
+    rotationClient: new RotationClient({ cookieStore, logger }),
     refresher: new BrowserRefresher({
       driver: new PlaywrightCliDriver(),
-      cookieStore: new CookieStore(),
+      cookieStore,
       logger,
     }),
-    cookieStore: new CookieStore(),
+    cookieStore,
     logger,
   });
   process.exit(0);

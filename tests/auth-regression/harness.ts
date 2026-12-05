@@ -70,6 +70,9 @@ export function makeSessionDeps(overrides: Record<string, unknown> = {}) {
     cookieStore,
     validator: new CookieValidator({ logger: makeLogger() as never }),
     refresher: { rotatePsidts: mock(async () => ({ rotated: false })) },
+    // L1 fake defaulting to ineligible so an accidental refresh() reaches the
+    // fake browser rung instead of a real client or network.
+    rotationClient: { rotate: mock(async () => ({ rotated: false, ineligible: true })) },
     cooldown: new RotationCooldown(),
     classifier: {
       classify: mock(async () => "live" as const),

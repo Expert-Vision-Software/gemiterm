@@ -1,7 +1,7 @@
 import chalk from "chalk";
 import type { AuthResult, Cookie, SessionState } from "../core/types.ts";
 import { Logger } from "../infrastructure/logger.ts";
-import { AuthenticationError, LoginCancelledError, LoginTimeoutError, LoginUnroutableError } from "../core/errors.ts";
+import { AuthenticationError, LoginCancelledError, LoginTimeoutError, LoginUnroutableError, RotationRequestError } from "../core/errors.ts";
 import { getDefaultProfileName } from "../infrastructure/config.ts";
 import { validateProfileName } from "../infrastructure/validators.ts";
 import { isRunningElevated, ElevationError } from "../infrastructure/elevation.ts";
@@ -15,7 +15,7 @@ import { SessionClassifier, type SessionProbeResult } from "./session-classifier
 export type { SessionProbeResult } from "./session-classifier.ts";
 import { BrowserRefresher, type RefresherDriver, type RotationResult } from "./browser-refresher.ts";
 import { RecoveryRung } from "./recovery.ts";
-import { RotationClient } from "./rotation-client.ts";
+import { RotationClient, browserFallbackWorthy, type RotationResult as L1RotationResult } from "./rotation-client.ts";
 import { PlaywrightCliDriver, isBrowserClosedError } from "../services/playwright-cli-driver.ts";
 import {
   GEMINI_APP_URL,
@@ -73,6 +73,10 @@ export interface CookieSessionDeps {
   cookieStore: Pick<CookieStore, "load" | "getJarMtime" | "saveFullJar">;
   validator: Pick<CookieValidator, "validate">;
   refresher: Pick<BrowserRefresher, "rotatePsidts">;
+  // L1 (spec #38, ticket #45): the fast HTTP RotateCookies rung shared by
+  // manual refresh and the keepalive — the SAME instance the recovery rung
+  // holds, so the mtime floor and in-process claim see one rotation stream.
+  rotationClient: Pick<RotationClient, "rotate">;
   cooldown: RotationCooldownSeam;
   classifier: Pick<SessionClassifier, "classify" | "classifyDetailed">;
   recovery: Pick<RecoveryRung, "recover">;
@@ -135,6 +139,7 @@ export class CookieSession {
   createKeepalive(profile: string, options?: SessionKeepaliveOptions): SessionKeepalive {
     return new SessionKeepalive(profile, {
       cookieStore: this.deps.cookieStore,
+      rotationClient: this.deps.rotationClient,
       refresher: this.deps.refresher,
       cooldown: this.deps.cooldown,
       logger: new Logger("session-keepalive"),
@@ -280,6 +285,11 @@ export class CookieSession {
     return await this.deps.classifier.classifyDetailed(profile);
   }
 
+  // L1-first manual refresh (spec #38, ticket #45, decision D1): the fast
+  // HTTP mint runs inside the unchanged cooldown gate; the browser engine is
+  // the fallback rung and fires only on the shared L1 failure set
+  // (`browserFallbackWorthy`). Guard shapes (rateLimited/inFlight) report
+  // "no rotation" without opening a browser.
   async refresh(profile: string): Promise<RotationResult> {
     if (!this.deps.cooldown.canRotate(profile)) {
       this.deps.logger.debug(
@@ -289,6 +299,40 @@ export class CookieSession {
     }
     const { cookies } = await this.deps.cookieStore.load(profile);
     const baseline = findRoutableCookieValue(cookies, PSIDTS_COOKIE_NAME);
+
+    let l1: L1RotationResult;
+    try {
+      l1 = await this.deps.rotationClient.rotate(profile);
+    } catch (err) {
+      // The client's contract is never-throw; a contract violation degrades
+      // to "L1 failed" so the browser rung still gets its chance.
+      this.deps.logger.warn(
+        `Manual refresh L1 rung threw for profile '${profile}': ${err}; falling back to the browser rung`,
+      );
+      l1 = {
+        rotated: false,
+        error: new RotationRequestError(
+          `Manual refresh RotateCookies rung threw for profile '${profile}'`,
+          err instanceof Error ? err : undefined,
+        ),
+      };
+    }
+
+    if (l1.rotated) {
+      this.deps.cooldown.record(profile);
+      this.deps.logger.info(
+        `Manual refresh for profile '${profile}': L1 RotateCookies minted fresh cookies; browser rung skipped`,
+      );
+      return { rotated: true };
+    }
+
+    if (!browserFallbackWorthy(l1)) {
+      this.deps.logger.debug(
+        `Manual refresh for profile '${profile}': L1 rotation recently handled or in flight; no rotation performed`,
+      );
+      return { rotated: false };
+    }
+
     const result = await this.deps.refresher.rotatePsidts(profile, baseline);
     if (result.rotated) {
       this.deps.cooldown.record(profile);
@@ -518,6 +562,7 @@ export function createCookieSession(deps: CreateCookieSessionDeps): CookieSessio
     cookieStore,
     validator: new CookieValidator({ logger }),
     refresher,
+    rotationClient,
     cooldown: new RotationCooldown(),
     classifier,
     recovery,

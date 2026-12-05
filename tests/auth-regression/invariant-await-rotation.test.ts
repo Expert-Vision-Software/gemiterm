@@ -77,6 +77,45 @@ describe("auth-regression: await detached rotation", () => {
     expect(deps.spawnRefreshRunner).toHaveBeenCalledTimes(1);
   });
 
+  test("an L1-minted jar observed in the same window as the released runner lock still re-arms (T7)", async () => {
+    // The runner is L1-first now (ticket #45): the mint lands as an on-disk
+    // jar change (CAS merge) and the child releases the lock in its finally.
+    // The wait must catch the jar change even when the lock conclusion fires
+    // in the same poll window — jar observation wins over "concluded without
+    // a jar change".
+    const store = new CookieStore();
+    await store.saveFullJar("p", postNovFullJar());
+    writeFileSync(getRefreshRunnerLockPath("p"), String(process.pid), "utf-8");
+    const deps = makeSessionDeps({
+      cookieStore: {
+        load: (p: string) => store.load(p),
+        saveFullJar: (p: string, c: Cookie[]) => store.saveFullJar(p, c),
+        getJarMtime: async () => STALE_MTIME(),
+      },
+      runnerLock: makeRunnerLockObserver(),
+      rotationWaitMs: 10_000,
+      pollIntervalMs: 5,
+    });
+    const session = makeSession(deps);
+    await session.ensureSession("p");
+    expect(session.rotationInFlight("p")).toBe(true);
+
+    const rotated = `l1-mint-${Date.now()}`;
+    const mintTimer = setTimeout(async () => {
+      await store.saveFullJar("p", withPsidts(postNovFullJar(), rotated));
+    }, 20);
+    const releaseTimer = setTimeout(() => rmSync(getRefreshRunnerLockPath("p"), { force: true }), 30);
+
+    const refreshed = await session.waitForRotation("p");
+    clearTimeout(mintTimer);
+    clearTimeout(releaseTimer);
+
+    expect(refreshed).not.toBeNull();
+    expect(psidtsValue(refreshed!.cookies)).toBe(rotated);
+    expect(psidtsOnDisk("p")).toBe(rotated);
+    expect(session.rotationInFlight("p")).toBe(false);
+  });
+
   test("timeout resolves null, keeps the rotation in flight, and writes nothing", async () => {
     const store = new CookieStore();
     const baselineJar = postNovFullJar();

@@ -110,6 +110,27 @@ export interface RotationClientDeps {
   floorMs?: number;
 }
 
+/**
+ * Whether an L1 `rotated:false` result should fall through to the L3 browser
+ * rung (spec #38, decision D1, tickets #43/#45). The set mirrors the failure
+ * modes a browser page load could fix: ineligible (no POST ever fired),
+ * withheld (2xx, no mint), definitive (401, DBSC-challenged), best-effort
+ * error. Guard shapes — `rateLimited` (a rotation just landed; the fresh
+ * mtime proves it) and `inFlight` (another caller owns this process's POST) —
+ * are NOT browser-worthy: both mean "recently handled or still running", and
+ * routine staleness must never open a browser (T7 demotion). Shared by the
+ * recovery ladder, the detached runner, the keepalive, and manual refresh so
+ * the trigger set cannot drift between sites.
+ */
+export function browserFallbackWorthy(result: RotationResult): boolean {
+  return (
+    result.ineligible === true ||
+    result.withheld === true ||
+    result.definitive === true ||
+    result.error !== undefined
+  );
+}
+
 // Per-process single-flight claim (docs §5.4 in-flight dedup): concurrent
 // callers for one profile share one POST instead of stampeding. Keyed on the
 // canonical profile path so two spellings of one profile collapse onto one

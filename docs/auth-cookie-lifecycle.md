@@ -371,15 +371,15 @@ Escalation, cheapest first. Each layer is a fallback for the one below it.
 
 | Rung | Mechanism | Browser? | Status | Revives a decayed session? |
 |---|---|:-:|---|---|
-| **L1** | Per-invocation HTTP `RotateCookies` POST | No | **[CURRENT — recovery's first rung (T5, ticket #43)]** | No — PSIDTS withheld on our account (§5.3) |
+| **L1** | Per-invocation HTTP `RotateCookies` POST | No | **[CURRENT — first rung everywhere (T5 recovery, T7 runner/keepalive/manual refresh, tickets #43/#45)]** | No — PSIDTS withheld on our account (§5.3) |
 | **L2** | Background keepalive | No | **[PLANNED]** | No — same engine as L1 |
-| **L3** | Browser-backed refresh from persistent profile | Yes (headless page load) | **[VALIDATED] — primary engine** | **Yes — resurrected a 9 h DEAD session** |
+| **L3** | Browser-backed refresh from persistent profile | Yes (headless page load) | **[VALIDATED] — fallback rung behind L1 (T7, ticket #45); still the resurrect engine** | **Yes — resurrected a 9 h DEAD session** |
 | **L4** | Master-token re-mint | No | **[FUTURE]** | Yes, by design (not built) |
 | **L5** | `GEMITERM_REFRESH_CMD` external hook | Depends | **[PLANNED]** | Depends on the script |
 | **L6** | Manual `gemiterm login` | Yes (headed) | **[CURRENT]** | Yes (human-driven) |
 | **L7** | OS-scheduled `gemiterm auth refresh` | Yes (L3 inside) | **[PLANNED]** | Prevents decay rather than reviving |
 
-### 4.1 L1 — HTTP `RotateCookies` POST **[CURRENT — wired into recovery (T5, ticket #43)]**
+### 4.1 L1 — HTTP `RotateCookies` POST **[CURRENT — first rung at every trigger site (T5 recovery; T7 runner/keepalive/manual refresh, tickets #43/#45)]**
 
 Fires once per CLI invocation, best-effort, before the first RPC. Wire in
 [§5](#5--the-rotatecookies-primitive). Guards:
@@ -412,11 +412,19 @@ accounts — **browser-backed refresh is the reliable engine; L2 remains cheap
 insurance** and keeps the identity surface warm. Re-evaluate if L1 mint
 recovers (canary table, §9).
 
-### 4.3 L3 — browser-backed refresh from the persistent profile **[VALIDATED] — primary engine**
+### 4.3 L3 — browser-backed refresh from the persistent profile **[VALIDATED] — fallback engine (behind L1), still the resurrect path**
 
 A page load on the persistent Chromium profile rotates PSIDTS via Google's
 own page JS. Validated end-to-end (playwright-cli, daemon-based): it
 resurrected a 9-hour DEAD session.
+
+**Trigger demotion (T7, ticket #45, decision D1):** every rotation trigger
+site (detached refresh-runner, keepalive tick, manual refresh, recovery
+ladder) now attempts L1 first and reaches this rung ONLY when L1 was
+ineligible / withheld / definitive-401 / failed. When L1 mints, L3 never
+runs — only one side may rotate a session's PSIDTS (the browser's DBSC
+rotation races ours otherwise, gemini2api doctrine). The rung's mechanics
+below are unchanged; only its callers changed.
 
 The flow, exactly as validated (see [docs/PLAYWRIGHT_CLI_API.md](PLAYWRIGHT_CLI_API.md)):
 
@@ -1061,6 +1069,75 @@ do not re-litigate them.
       re-arm on every success path),
       tests/auth-regression/invariant-capture-integrity.test.ts (L3
       on-disk propagation now behind an L1 no-mint gate).
+  - T7 slice (ticket #45, decision D1) — rotation engine demoted to the
+    fallback rung at every trigger site; routine staleness never opens a
+    browser:
+    - Shared L3 trigger set: new `browserFallbackWorthy`
+      (`src/auth/rotation-client.ts`) — `ineligible || withheld ||
+      definitive || error` — replaces recovery's private `browserWorthy`
+      (delegating now) and is consumed by ALL FOUR sites, so the trigger set
+      cannot drift between the ladder, the runner, the keepalive, and manual
+      refresh. Guard shapes (`rateLimited`: the fresh mtime proves a rotation
+      just landed; `inFlight`: another caller owns this process's POST) are
+      NOT browser-worthy at any site — they resolve "no rotation" quietly.
+    - Detached runner (`src/auth/refresh-runner.ts` `runRefresh`): L1
+      `RotationClient.rotate` first → an L1 mint returns `rotated:true` with
+      the browser rung skipped entirely (D1: only one side may rotate a
+      session's PSIDTS — the shared-profile DBSC race) → L3
+      `rotatePsidts` only on the failure set, with the same on-disk-baseline
+      mechanics as before. Lock/single-flight semantics byte-identical: the
+      lock is acquired by the spawning parent and released in the finally on
+      every path (L1 mint, L3 success, L3 throw, L1 contract violation). An
+      L1 throw (client contract violation) degrades to "L1 failed" and still
+      reaches L3 (recovery precedent). `spawnDetachedRefreshRunner` spawn/
+      env/log mechanics untouched; the child's `import.meta.main` wires ONE
+      shared `RotationClient`/`CookieStore` instance with the refresher (the
+      T5 createCookieSession pattern).
+    - Keepalive (`src/auth/session-keepalive.ts` `tick()`): L1-first inside
+      the unchanged fast-path + cooldown gates. An L1 mint updates
+      `lastObservedBaseline` via the existing post-rotation baseline logic
+      (fed by the minted rows, store re-read fallback) and records the
+      shared cooldown; L3 fires only on the failure set with
+      `lastObservedBaseline` as its baseline. Failures stay warn+reschedule,
+      never fatal; an L1 throw degrades to the browser rung.
+    - Manual refresh (`src/auth/cookie-session.ts` `refresh()`): same
+      L1-first ordering inside the unchanged cooldown gate; an L1 mint
+      records the cooldown (so a following keepalive tick or refresh within
+      the 60 s floor is suppressed) and skips the browser; L3 on the failure
+      set records the cooldown only on a mint, as before.
+      `createCookieSession` hands the SAME `RotationClient` instance to the
+      recovery rung, the facade, and the keepalive; `createKeepalive` passes
+      it through. Stale-arm (`ensureSession`) spawn semantics unchanged —
+      the runner itself is L1-first, and `waitForRotation` observes the jar +
+      runner lock, not the rung.
+    - `browser-refresher.ts` and `playwright-cli-driver.ts` argv surfaces
+      UNTOUCHED (regression-gated): `openHeadless`/`openHeaded`/`stateSave`
+      byte-identical; the 2-poll anonymous fast-fail stays (it classifies the
+      BROWSER being signed out, still correct for the L3 fallback). The L1
+      mint supersedes server-side and is persisted via CAS before the rung
+      resolves, so the supersession doctrine holds on the new path too.
+    - Liveness semantics stay OUT of the rotation path: no site reads a
+      rotation outcome as a session verdict — T5's verdict ladder owns that
+      (anti-pattern 3).
+    - Invariant coverage: tests/auth-regression/
+      invariant-rotation-demotion.test.ts (NEW: driver-fake spawn counters —
+      L1 mint ⇒ `openHeadless` count 0 and the minted jar on disk, for the
+      runner via the REAL BrowserRefresher + REAL RotationClient with
+      hermetic fetch; L1 ineligible ⇒ exactly one browser rotation;
+      keepalive and facade-refresh legs), tests/auth-regression/
+      invariant-rotation-single-flight.test.ts (runner lock lifecycle with
+      L1-first: released + re-acquirable after L1-mint, L1-failure→L3, and
+      crashed-browser runs), tests/auth-regression/
+      invariant-await-rotation.test.ts (an L1-minted jar observed in the
+      same poll window as the released runner lock still re-arms the
+      waiter), tests/auth-regression/invariant-keepalive-baseline.test.ts
+      (post-L1-mint baseline through the real client),
+      tests/auth/refresh-runner.test.ts (L1-first order, D1 skip, failure
+      set, guard shapes, contract-violation degradation, lock release on all
+      paths), tests/auth/session-keepalive.test.ts, tests/auth/
+      cookie-session.test.ts (refresh L1-first + cooldown semantics).
+      `invariant-bunx-only-invocation.test.ts` and
+      `invariant-cross-os-profile-guard.test.ts` pass UNCHANGED.
 
 - **2026-08-15** — initial version. Embeds the 2026-08-15 ablation study
   (validated): PSIDTS as sole individually-required cookie, PSIDTS

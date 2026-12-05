@@ -11,7 +11,7 @@ import { existsSync, utimesSync } from "node:fs";
 import type { Cookie } from "../../src/core/types.ts";
 import { CookieStore } from "../../src/auth/cookie-store.ts";
 import { makeRunnerLock } from "../../src/auth/refresh-runner-lock.ts";
-import { spawnDetachedRefreshRunner } from "../../src/auth/refresh-runner.ts";
+import { spawnDetachedRefreshRunner, runRefresh } from "../../src/auth/refresh-runner.ts";
 import { RecoveryRung } from "../../src/auth/recovery.ts";
 import { BrowserRefresher } from "../../src/auth/browser-refresher.ts";
 import { postNovFullJar } from "./fixtures.ts";
@@ -60,6 +60,66 @@ describe("auth-regression: spawn gate", () => {
 
     await spawnDetachedRefreshRunner("gate", { openLogFd: () => 1, spawn });
     expect(spawnCalls).toBe(1);
+  });
+});
+
+// T7 (ticket #45): the runner child is L1-first now, and its lock lifecycle
+// must be identical on every rung outcome — the parent's spawn gate depends
+// on the child's finally-release whether the refresh minted via HTTP or fell
+// back to the browser rung.
+describe("auth-regression: runner lock lifecycle with L1-first runRefresh", () => {
+  test("an L1-mint run releases the lock so the next spawn gate re-arms", async () => {
+    const store = new CookieStore();
+    await store.saveFullJar("p", postNovFullJar());
+
+    const lock = makeRunnerLock();
+    expect(await lock.tryAcquire("p")).toBe(true);
+
+    await runRefresh("p", {
+      rotationClient: { rotate: mock(async () => ({ rotated: true, minted: [] })) },
+      refresher: { rotatePsidts: mock(async () => { throw new Error("browser rung must not run after an L1 mint"); }) },
+      cookieStore: store,
+      logger: makeLogger() as never,
+    });
+
+    expect(existsSync(lockPath("p"))).toBe(false);
+    expect(await lock.tryAcquire("p")).toBe(true);
+  });
+
+  test("an L1-failure run that falls back to the browser releases the lock too", async () => {
+    const store = new CookieStore();
+    await store.saveFullJar("p", postNovFullJar());
+
+    const lock = makeRunnerLock();
+    expect(await lock.tryAcquire("p")).toBe(true);
+
+    await runRefresh("p", {
+      rotationClient: { rotate: mock(async () => ({ rotated: false, withheld: true })) },
+      refresher: { rotatePsidts: mock(async () => ({ rotated: true })) },
+      cookieStore: store,
+      logger: makeLogger() as never,
+    });
+
+    expect(existsSync(lockPath("p"))).toBe(false);
+    expect(await lock.tryAcquire("p")).toBe(true);
+  });
+
+  test("a crashed-browser run (L3 throws) still releases the lock", async () => {
+    const store = new CookieStore();
+    await store.saveFullJar("p", postNovFullJar());
+
+    const lock = makeRunnerLock();
+    expect(await lock.tryAcquire("p")).toBe(true);
+
+    await runRefresh("p", {
+      rotationClient: { rotate: mock(async () => ({ rotated: false, ineligible: true })) },
+      refresher: { rotatePsidts: mock(async () => { throw new Error("browser exploded"); }) },
+      cookieStore: store,
+      logger: makeLogger() as never,
+    });
+
+    expect(existsSync(lockPath("p"))).toBe(false);
+    expect(await lock.tryAcquire("p")).toBe(true);
   });
 });
 

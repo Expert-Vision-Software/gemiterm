@@ -3,6 +3,7 @@ import type { Logger } from "../infrastructure/logger.ts";
 import { AuthenticationError } from "../core/errors.ts";
 import type { BrowserRefresher, RotationResult as L3RotationResult } from "./browser-refresher.ts";
 import type { RotationClient } from "./rotation-client.ts";
+import { browserFallbackWorthy } from "./rotation-client.ts";
 import type { SessionClassifier } from "./session-classifier.ts";
 import type { ArmedSession } from "./cookie-session.ts";
 import { PSIDTS_COOKIE_NAME } from "./auth-constants.ts";
@@ -24,25 +25,16 @@ export interface RecoveryDeps {
 
 // L3 trigger set (ticket #43 / decision D1): the browser rung is expensive
 // and disturbs the shared persistent profile, so it fires only when L1
-// failed in a way a browser page load could fix — ineligible (no POST ever
-// fired), withheld (2xx, no mint), definitive (401, DBSC-challenged), or a
-// best-effort error. Guard shapes — rateLimited (a rotation just landed; the
-// fresh mtime proves it) and inFlight (another caller owns this process's
-// POST) — are NOT browser-worthy: both mean "rotation recently handled or
-// still running", and the verdict rung decides liveness from the jar, not
-// from rotation freshness.
+// failed in a way a browser page load could fix. The set lives on
+// `browserFallbackWorthy` (rotation-client.ts) so the recovery ladder, the
+// detached runner, the keepalive, and manual refresh cannot drift (T7).
 type RotationClientFailure = Exclude<
   Awaited<ReturnType<RotationClient["rotate"]>>,
   { rotated: true }
 >;
 
 function browserWorthy(result: RotationClientFailure): boolean {
-  return (
-    result.ineligible === true ||
-    result.withheld === true ||
-    result.definitive === true ||
-    result.error !== undefined
-  );
+  return browserFallbackWorthy(result);
 }
 
 export class RecoveryRung {
