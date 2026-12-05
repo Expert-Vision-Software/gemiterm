@@ -79,6 +79,7 @@ class MockAPIError extends Error {
 
 let mockClientInstances: RawGemini[];
 let mockClientConstructorCallCount: number;
+let mockClientConstructorArgs: Array<{ secure_1psid?: string; cookies?: Record<string, string>; timeout?: number; autoClose?: boolean }>;
 let mockOverrides: {
   chats?: RawChatRow[] | null;
   readChat?: (cid: string, limit?: number) => RawChatTurn[] | null;
@@ -185,12 +186,17 @@ function createProfileCookieLoader(storage: CookieStorage): ProfileCookieLoader 
 function installGeminiReverseMock(overrides?: typeof mockOverrides): GeminiClientDeps {
   mockClientInstances = [];
   mockClientConstructorCallCount = 0;
+  mockClientConstructorArgs = [];
   mockOverrides = overrides;
 
-  const mockGeminiFactory = function(config?: { secure_1psid?: string; timeout?: number; autoClose?: boolean }) {
+  // Mirrors gemini-web-sdk 3.0.0's constructor: secure_1psid seeds the jar and
+  // the typed `cookies` option is merged on top (entries there take precedence).
+  const mockGeminiFactory = function(config?: { secure_1psid?: string; cookies?: Record<string, string>; timeout?: number; autoClose?: boolean }) {
     mockClientConstructorCallCount++;
+    mockClientConstructorArgs.push(config ?? {});
     const cookies: Record<string, string> = {};
     if (config?.secure_1psid) cookies["__Secure-1PSID"] = config.secure_1psid;
+    Object.assign(cookies, config?.cookies ?? {});
     const session = createMockSession();
 
     const instance: RawGemini & { cookies: Record<string, string> } = {
@@ -1547,6 +1553,34 @@ describe("GeminiClientService", () => {
     function row(name: string, value: string, domain: string): Cookie {
       return { name, value, domain, path: "/", expires: farFuture(), httpOnly: true, secure: true, sameSite: "Lax" };
     }
+
+    test("constructor receives the full routed row set via the typed cookies option", async () => {
+      const routableCookies = [
+        row("__Secure-1PSID", "psid-value", ".google.com"),
+        row("__Secure-1PSIDTS", "psidts-value", ".google.com"),
+        row("SID", "sid-value", ".google.com"),
+        row("OSID", "osid-value", "gemini.google.com"),
+      ];
+      const d = installGeminiReverseMock({ chats: [] });
+
+      const { GeminiClientService } = await import("../../src/services/gemini-client-wrapper.ts");
+      new GeminiClientService(
+        { secure1psid: "psid-value", secure1psidts: "psidts-value", routableCookies },
+        logger,
+        undefined,
+        undefined,
+        d,
+      );
+
+      const args = mockClientConstructorArgs[0]!;
+      expect(args.cookies).toEqual({
+        "__Secure-1PSID": "psid-value",
+        "__Secure-1PSIDTS": "psidts-value",
+        SID: "sid-value",
+        OSID: "osid-value",
+      });
+      expect(args.secure_1psid).toBe("psid-value");
+    });
 
     test("client.cookies receives the full routed row set (host-only OSID included)", async () => {
       const routableCookies = [

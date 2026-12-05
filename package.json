@@ -1,6 +1,6 @@
 {
   "name": "gemiterm",
-  "version": "3.2.0",
+  "version": "3.2.1",
   "module": "index.ts",
   "type": "module",
   "repository": {
@@ -59,6 +59,6 @@
     "chalk": "^5.6.2",
     "cli-table3": "^0.6.5",
     "commander": "^15.0.0",
-    "gemini-web-sdk": "^2.3.0"
+    "gemini-web-sdk": "^3.0.0"
   }
 }

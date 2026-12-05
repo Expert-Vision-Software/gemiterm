@@ -6,9 +6,11 @@
 //   - NO-DRIFT: the row set handed to the SDK config equals the session
 //     classifier's routable header row set for the same jar (both route
 //     through cookie-validation.ts:routableCookieRows).
-//   - the wrapper populates client.cookies from that row set (the SDK
-//     flattens it into one Cookie header per request), including the
-//     PSIDTS-null-but-binding-live case (OSID/SID/binding rows still wired).
+//   - the wrapper hands that row set to the SDK's typed `cookies`
+//     constructor option (gemini-web-sdk 3.0.0; no post-construction
+//     mutation), which the SDK flattens into one Cookie header per request,
+//     including the PSIDTS-null-but-binding-live case (OSID/SID/binding rows
+//     still wired).
 //   - arming semantics unchanged: ArmedSession still carries the FULL jar
 //     cookies and keys on the routable PSIDTS value (or null).
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
@@ -48,13 +50,32 @@ function scopeTrapJar(): Cookie[] {
   );
 }
 
-/** Minimal SDK reverse-mock that records the client.cookies map per instance. */
+/**
+ * Minimal SDK reverse-mock that records the client.cookies map per instance.
+ * Mirrors gemini-web-sdk 3.0.0: `secure_1psid` seeds the jar and the typed
+ * `cookies` constructor option is merged on top.
+ */
 function wireSpyDeps() {
   const instances: Array<{ cookies: Record<string, string> }> = [];
-  function Gemini(this: unknown) {
+  const constructorOpts: Array<{ secure_1psid?: string; cookies?: Record<string, string> }> = [];
+  // Any write to client.cookies after construction is recorded: the ticket
+  // deletes the post-construction mutation, and the wire must come from the
+  // typed constructor option alone.
+  const postConstructionWrites: string[] = [];
+  function Gemini(this: unknown, opts?: { secure_1psid?: string; cookies?: Record<string, string> }) {
+    constructorOpts.push(opts ?? {});
     const record: Record<string, string> = {};
+    if (opts?.secure_1psid) record["__Secure-1PSID"] = opts.secure_1psid;
+    Object.assign(record, opts?.cookies ?? {});
+    let constructed = false;
+    const observed = new Proxy(record, {
+      set(target, property, value) {
+        if (constructed) postConstructionWrites.push(String(property));
+        return Reflect.set(target, property, value);
+      },
+    });
     const obj = {
-      cookies: record,
+      cookies: observed,
       init: async () => {},
       chats: async () => [] as unknown[],
       readChat: async (_cid: string) => null,
@@ -62,6 +83,7 @@ function wireSpyDeps() {
       deleteChat: async () => {},
       models: async () => [] as unknown[],
     };
+    constructed = true;
     instances.push(obj);
     return obj;
   }
@@ -74,7 +96,7 @@ function wireSpyDeps() {
     ModelInvalid: class ModelInvalidMock {},
     TemporarilyBlocked: class TemporarilyBlockedMock {},
   };
-  return { deps, instances };
+  return { deps, instances, constructorOpts, postConstructionWrites };
 }
 
 describe("auth-regression: SDK wire surface (no-drift)", () => {
@@ -112,8 +134,8 @@ describe("auth-regression: SDK wire surface (no-drift)", () => {
 });
 
 describe("auth-regression: SDK wire surface (wrapper population)", () => {
-  test("client.cookies receives every routed row (OSID included), not just PSID(+PSIDTS)", () => {
-    const { deps, instances } = wireSpyDeps();
+  test("constructor cookies option receives every routed row (OSID included), not just PSID(+PSIDTS)", () => {
+    const { deps, instances, constructorOpts, postConstructionWrites } = wireSpyDeps();
     const config = toSdkCookieConfig(postNovFullJar());
     new GeminiClientService(
       { secure1psid: config.secure1psid, secure1psidts: config.secure1psidts, routableCookies: config.routableCookies },
@@ -131,6 +153,15 @@ describe("auth-regression: SDK wire surface (wrapper population)", () => {
     }
     expect(cookies["OSID"]).toBe("synthetic.osid.value");
     expect(cookies["SID"]).toBe("synthetic.sid.value");
+    // The map arrives via the typed constructor option; nothing is mutated
+    // on the client afterwards. Equality (not containment) proves the
+    // constructor map is exactly the classifier row set.
+    const opts = constructorOpts[0]!;
+    const expectedMap = Object.fromEntries(
+      headerPairs(postNovFullJar()).map((pair) => pair.split("=") as [string, string]),
+    );
+    expect(opts.cookies).toEqual(expectedMap);
+    expect(postConstructionWrites).toEqual([]);
   });
 
   test("PSIDTS-null-but-binding-live: full row set wired, no PSIDTS key on the client", () => {
