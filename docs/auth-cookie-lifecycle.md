@@ -235,7 +235,7 @@ Three facts drive the whole design:
    typed `cookies` constructor option for the full map — GemiTerm passes the
    gemini-routable row set there, see the changelog entry for issue #50. The
    wire is the same full-cookie `Cookie` header as the post-Nov fix.)
-   No companion cookies are ever sent by the SDK; nothing proactive exists.
+   The SDK never mints or rotates cookies; nothing proactive exists.
    Passive merging cannot fire once requests start failing — decay is
    irreversible from inside the SDK.
 3. **The browser DB keeps rotating after the export stops.** Any page load on

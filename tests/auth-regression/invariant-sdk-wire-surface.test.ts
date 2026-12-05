@@ -154,12 +154,13 @@ describe("auth-regression: SDK wire surface (wrapper population)", () => {
     expect(cookies["OSID"]).toBe("synthetic.osid.value");
     expect(cookies["SID"]).toBe("synthetic.sid.value");
     // The map arrives via the typed constructor option; nothing is mutated
-    // on the client afterwards.
+    // on the client afterwards. Equality (not containment) proves the
+    // constructor map is exactly the classifier row set.
     const opts = constructorOpts[0]!;
-    for (const pair of headerPairs(postNovFullJar())) {
-      const [name, value] = pair.split("=");
-      expect(opts.cookies?.[name!]).toBe(value);
-    }
+    const expectedMap = Object.fromEntries(
+      headerPairs(postNovFullJar()).map((pair) => pair.split("=") as [string, string]),
+    );
+    expect(opts.cookies).toEqual(expectedMap);
     expect(postConstructionWrites).toEqual([]);
   });
 
