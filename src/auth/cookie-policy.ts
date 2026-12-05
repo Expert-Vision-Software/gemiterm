@@ -96,3 +96,59 @@ export function secondaryBindingIsLive(rows: Cookie[]): boolean {
   }
   return hasValidSecondaryBinding(unexpired);
 }
+
+/**
+ * Whether the jar holds the tier-1 OSID: name exactly `OSID`, domain
+ * `gemini.google.com` (host-only in real jars). A names-only set cannot
+ * express the domain half, so this is row/domain-aware whenever rows are
+ * available; the name-only fallback (no rows) accepts bare `OSID` presence in
+ * the name set and is best-effort only — callers that hold storage rows
+ * should always pass them.
+ *
+ * Tier-1 presence is deliberately expiry-agnostic (matching the name-only
+ * PSID/SID presence checks and notebooklm-py's `MINIMUM_REQUIRED_COOKIES`
+ * semantics); expiry awareness lives exclusively in the PSIDTS waiver via
+ * {@link secondaryBindingIsLive}.
+ */
+function hasRequiredOsid(names: Set<string>, rows?: Cookie[]): boolean {
+  if (rows === undefined) {
+    return names.has(OSID_COOKIE_NAME);
+  }
+  return rows.some((row) => {
+    if (typeof row !== "object" || row === null || row.name !== OSID_COOKIE_NAME) {
+      return false;
+    }
+    const domain = typeof row.domain === "string" ? row.domain : "";
+    const attribute = domain.startsWith(".") ? domain.slice(1) : domain;
+    return attribute === OSID_REQUIRED_DOMAIN;
+  });
+}
+
+/**
+ * The required cookies a jar lacks. Tier 1: `__Secure-1PSID`, `SID`, and
+ * `OSID` @ `gemini.google.com` (see {@link hasRequiredOsid} for the name-only
+ * caveat). `__Secure-1PSIDTS` is reported missing only when it is absent AND
+ * the secondary binding does not hold: name-only binding completeness when
+ * `rows` is omitted, binding liveness over the rows when provided
+ * (notebooklm-py #2534 two-variant design: callers without expiry data get
+ * the weaker name-only answer).
+ */
+export function missingRequiredCookies(names: Set<string>, rows?: Cookie[]): Set<string> {
+  const missing = new Set<string>();
+  if (!names.has(PSID_COOKIE_NAME)) {
+    missing.add(PSID_COOKIE_NAME);
+  }
+  if (!names.has(SID_COOKIE_NAME)) {
+    missing.add(SID_COOKIE_NAME);
+  }
+  if (!hasRequiredOsid(names, rows)) {
+    missing.add(OSID_COOKIE_NAME);
+  }
+  if (!names.has(PSIDTS_COOKIE_NAME)) {
+    const bound = rows === undefined ? hasValidSecondaryBinding(names) : secondaryBindingIsLive(rows);
+    if (!bound) {
+      missing.add(PSIDTS_COOKIE_NAME);
+    }
+  }
+  return missing;
+}
