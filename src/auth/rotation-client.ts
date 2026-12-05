@@ -121,6 +121,17 @@ export interface RotationClientDeps {
  * routine staleness must never open a browser (T7 demotion). Shared by the
  * recovery ladder, the detached runner, the keepalive, and manual refresh so
  * the trigger set cannot drift between sites.
+ *
+ * HTTP 400 is DELIBERATELY excluded (review ruling 2026-12-05, spec #38
+ * finding (b)①): the 400 branch resolves to a flag-less `{rotated:false}`
+ * — wire drift, the endpoint rejecting this client's payload contract
+ * (body/headers). A browser page load cannot repair a contract change on
+ * Google's side, so opening L3 for it would burn a browser run per refresh
+ * for nothing, and live sessions are already protected by recovery's
+ * classifier verdict rung. Contrast `withheld` (2xx, no mint): that IS
+ * fallback-worthy — the jar is contract-valid and the validated L3
+ * resurrect path may still apply. Pinned by
+ * tests/auth-regression/invariant-rotation-client.test.ts.
  */
 export function browserFallbackWorthy(result: RotationResult): boolean {
   return (
@@ -129,6 +140,72 @@ export function browserFallbackWorthy(result: RotationResult): boolean {
     result.definitive === true ||
     result.error !== undefined
   );
+}
+
+/** One step of the shared L1-first ladder head ({@link attemptL1} result). */
+export interface L1LadderStep {
+  /**
+   * The L1 result. A contract-violating throw from `rotate` (the client's
+   * contract is never-throw) degrades to a typed
+   * `{rotated:false, error:RotationRequestError}` so the ladder still
+   * continues instead of crashing before the browser rung.
+   */
+  l1: RotationResult;
+  /**
+   * Whether the caller should fall through to the L3 browser rung: true on
+   * the shared failure set ({@link browserFallbackWorthy}) and on a degraded
+   * throw; false on a mint and on the guard shapes (`rateLimited`/`inFlight`
+   * — "recently handled or still running", never worth a browser).
+   */
+  runBrowser: boolean;
+}
+
+export interface L1LadderOptions {
+  /** Profile name — only used for the degrade error's message text. */
+  profile: string;
+  /**
+   * Site label for the degrade error message, e.g. "Manual refresh" /
+   * "Keepalive" (renders as `<label> RotateCookies rung threw for profile
+   * '<profile>'`). Existing wording per site is preserved via this label.
+   */
+  label: string;
+  /**
+   * Called with the raw contract-violation throw before it is degraded, so
+   * each site keeps its own warn log wording.
+   */
+  onThrow?: (err: unknown) => void;
+}
+
+/**
+ * The shared L1-first ladder head (spec #38, ticket #45, decision D1; review
+ * consolidation 2026-12-05): attempt the fast HTTP mint, degrade a
+ * contract-violating throw, and decide the browser fall-through — the logic
+ * that was near-verbatim in `CookieSession.refresh`, `RecoveryRung.recover`,
+ * `runRefresh`, and `SessionKeepalive.tick`. Sites consume
+ * `{l1, runBrowser}` and keep their OWN post-ladder logic (cooldown records,
+ * baseline updates, re-arm, recovery's classifier follow-through) — this
+ * helper owns only the shared head, and its trigger decisions route through
+ * {@link browserFallbackWorthy} so the L3 trigger set cannot drift.
+ */
+export async function attemptL1(
+  rotate: () => Promise<RotationResult>,
+  opts: L1LadderOptions,
+): Promise<L1LadderStep> {
+  let l1: RotationResult;
+  try {
+    l1 = await rotate();
+  } catch (err) {
+    opts.onThrow?.(err);
+    l1 = {
+      rotated: false,
+      error: new RotationRequestError(
+        `${opts.label} RotateCookies rung threw for profile '${opts.profile}'`,
+        err instanceof Error ? err : undefined,
+      ),
+    };
+    return { l1, runBrowser: true };
+  }
+  return { l1, runBrowser: l1.rotated ? false : browserFallbackWorthy(l1) };
 }
 
 // Per-process single-flight claim (docs §5.4 in-flight dedup): concurrent

@@ -1,10 +1,8 @@
 import type { Logger } from "../infrastructure/logger.ts";
 import type { Cookie } from "../core/types.ts";
-import { RotationRequestError } from "../core/errors.ts";
 import type { CookieStore } from "./cookie-store.ts";
 import { BrowserRefresher } from "./browser-refresher.ts";
-import type { RotationClient, RotationResult as L1Result } from "./rotation-client.ts";
-import { browserFallbackWorthy } from "./rotation-client.ts";
+import { attemptL1, type RotationClient } from "./rotation-client.ts";
 import { PSIDTS_COOKIE_NAME } from "./auth-constants.ts";
 import { findRoutableCookieValue } from "./cookie-validation.ts";
 import type { RotationCooldownSeam } from "./rotation-cooldown.ts";
@@ -98,28 +96,21 @@ export class SessionKeepalive {
         return;
       }
 
-      // L1 first (spec #38, ticket #45, decision D1): the fast HTTP mint runs
-      // inside the existing cooldown gate; the browser engine is the fallback
-      // rung and fires only on the shared L1 failure set. Routine staleness
-      // never opens a browser.
-      let l1: L1Result;
-      try {
-        l1 = await this.deps.rotationClient.rotate(this.profile);
-      } catch (err) {
-        // The client's contract is never-throw; a contract violation degrades
-        // to "L1 failed" (typed as a best-effort error) so the browser rung
-        // still gets its chance (recovery.ts precedent).
-        this.deps.logger.warn(
-          `Keepalive L1 rung threw for profile '${this.profile}': ${err}; falling back to the browser rung`,
-        );
-        l1 = {
-          rotated: false,
-          error: new RotationRequestError(
-            `Keepalive RotateCookies rung threw for profile '${this.profile}'`,
-            err instanceof Error ? err : undefined,
-          ),
-        };
-      }
+      // L1 first (spec #38, ticket #45, decision D1) via the shared ladder
+      // head: the fast HTTP mint runs inside the existing cooldown + fast-
+      // path gates; the browser engine is the fallback rung and fires only
+      // on the shared L1 failure set. Routine staleness never opens a
+      // browser; a contract-violating throw degrades inside attemptL1 to
+      // "L1 failed" (recovery precedent).
+      const { l1, runBrowser } = await attemptL1(() => this.deps.rotationClient.rotate(this.profile), {
+        profile: this.profile,
+        label: "Keepalive",
+        onThrow: (err) => {
+          this.deps.logger.warn(
+            `Keepalive L1 rung threw for profile '${this.profile}': ${err}; falling back to the browser rung`,
+          );
+        },
+      });
 
       if (l1.rotated) {
         this.lastObservedBaseline = await this.resolvePostRotationBaseline(l1.minted);
@@ -129,7 +120,7 @@ export class SessionKeepalive {
         return;
       }
 
-      if (!browserFallbackWorthy(l1)) {
+      if (!runBrowser) {
         // rateLimited (a rotation just landed — the fresh mtime proves it) or
         // inFlight (another caller owns this process's POST): nothing to do
         // this tick, and no browser to open.

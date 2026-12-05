@@ -3,7 +3,7 @@ import type { Logger } from "../infrastructure/logger.ts";
 import { AuthenticationError } from "../core/errors.ts";
 import type { BrowserRefresher, RotationResult as L3RotationResult } from "./browser-refresher.ts";
 import type { RotationClient } from "./rotation-client.ts";
-import { browserFallbackWorthy } from "./rotation-client.ts";
+import { attemptL1 } from "./rotation-client.ts";
 import type { SessionClassifier } from "./session-classifier.ts";
 import type { ArmedSession } from "./cookie-session.ts";
 import { PSIDTS_COOKIE_NAME } from "./auth-constants.ts";
@@ -23,19 +23,10 @@ export interface RecoveryDeps {
   logger: Logger;
 }
 
-// L3 trigger set (ticket #43 / decision D1): the browser rung is expensive
-// and disturbs the shared persistent profile, so it fires only when L1
-// failed in a way a browser page load could fix. The set lives on
-// `browserFallbackWorthy` (rotation-client.ts) so the recovery ladder, the
-// detached runner, the keepalive, and manual refresh cannot drift (T7).
-type RotationClientFailure = Exclude<
-  Awaited<ReturnType<RotationClient["rotate"]>>,
-  { rotated: true }
->;
-
-function browserWorthy(result: RotationClientFailure): boolean {
-  return browserFallbackWorthy(result);
-}
+// The L3 trigger decision lives on `attemptL1` (rotation-client.ts) — the
+// shared ladder head routes through `browserFallbackWorthy` so the recovery
+// ladder, the detached runner, the keepalive, and manual refresh cannot
+// drift (T7; review consolidation 2026-12-05).
 
 export class RecoveryRung {
   private readonly deps: RecoveryDeps;
@@ -53,35 +44,33 @@ export class RecoveryRung {
       this.deps.logger.debug(`recovery: no stored jar for profile '${profile}'`);
     }
 
-    // L1 — HTTP RotateCookies POST (fast, no browser). A rotated:false here
-    // is "no mint", nothing more — never signed-out evidence (anti-pattern 3).
-    let l1Failure: RotationClientFailure | null = null;
-    let l1Threw = false;
-    try {
-      const l1 = await this.deps.rotationClient.rotate(profile);
-      if (l1.rotated) {
-        this.deps.logger.info(
-          `recovery: RotateCookies minted fresh cookies for profile '${profile}' — re-arming without a browser`,
-        );
-        return await this.rearmSession(profile);
-      }
-      l1Failure = l1;
-    } catch (err) {
-      // The client's contract is never-throw (rotation-client.ts); a
-      // contract violation still degrades to "L1 failed" so the ladder
-      // continues instead of crashing before the browser rung.
-      l1Threw = true;
-      this.deps.logger.warn(`recovery: RotateCookies rung threw for profile '${profile}': ${err}`);
+    // L1 — HTTP RotateCookies POST (fast, no browser), via the shared ladder
+    // head. A rotated:false here is "no mint", nothing more — never
+    // signed-out evidence (anti-pattern 3). A contract-violating throw
+    // degrades inside attemptL1 to "L1 failed" so the ladder continues
+    // instead of crashing before the browser rung.
+    let rungError: unknown = null;
+    const { l1, runBrowser } = await attemptL1(() => this.deps.rotationClient.rotate(profile), {
+      profile,
+      label: "Recovery",
+      onThrow: (err) => {
+        this.deps.logger.warn(`recovery: RotateCookies rung threw for profile '${profile}': ${err}`);
+      },
+    });
+    if (l1.rotated) {
+      this.deps.logger.info(
+        `recovery: RotateCookies minted fresh cookies for profile '${profile}' — re-arming without a browser`,
+      );
+      return await this.rearmSession(profile);
     }
 
-    let rungError: unknown = null;
-    if (l1Threw || (l1Failure !== null && browserWorthy(l1Failure))) {
+    if (runBrowser) {
+      // Distinct session name (openspec/changes/fix-rotation-dead-end):
+      // recovery may run while a detached runner is still alive for this
+      // profile; sharing `refresh-<profile>` would let either side's
+      // finally-close kill the other's browser mid-poll.
       let l3: L3RotationResult | null = null;
       try {
-        // Distinct session name (openspec/changes/fix-rotation-dead-end):
-        // recovery may run while a detached runner is still alive for this
-        // profile; sharing `refresh-<profile>` would let either side's
-        // finally-close kill the other's browser mid-poll.
         l3 = await this.deps.refresher.rotatePsidts(
           profile,
           baseline,

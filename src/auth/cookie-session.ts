@@ -1,7 +1,7 @@
 import chalk from "chalk";
 import type { AuthResult, Cookie, SessionState } from "../core/types.ts";
 import { Logger } from "../infrastructure/logger.ts";
-import { AuthenticationError, LoginCancelledError, LoginTimeoutError, LoginUnroutableError, RotationRequestError } from "../core/errors.ts";
+import { AuthenticationError, LoginCancelledError, LoginTimeoutError, LoginUnroutableError } from "../core/errors.ts";
 import { getDefaultProfileName } from "../infrastructure/config.ts";
 import { validateProfileName } from "../infrastructure/validators.ts";
 import { isRunningElevated, ElevationError } from "../infrastructure/elevation.ts";
@@ -15,7 +15,7 @@ import { SessionClassifier, type SessionProbeResult } from "./session-classifier
 export type { SessionProbeResult } from "./session-classifier.ts";
 import { BrowserRefresher, type RefresherDriver, type RotationResult } from "./browser-refresher.ts";
 import { RecoveryRung } from "./recovery.ts";
-import { RotationClient, browserFallbackWorthy, type RotationResult as L1RotationResult } from "./rotation-client.ts";
+import { RotationClient, attemptL1 } from "./rotation-client.ts";
 import { PlaywrightCliDriver, isBrowserClosedError } from "../services/playwright-cli-driver.ts";
 import {
   GEMINI_APP_URL,
@@ -296,9 +296,9 @@ export class CookieSession {
 
   // L1-first manual refresh (spec #38, ticket #45, decision D1): the fast
   // HTTP mint runs inside the unchanged cooldown gate; the browser engine is
-  // the fallback rung and fires only on the shared L1 failure set
-  // (`browserFallbackWorthy`). Guard shapes (rateLimited/inFlight) report
-  // "no rotation" without opening a browser.
+  // the fallback rung and fires only on the shared L1 failure set resolved
+  // by `attemptL1` (via `browserFallbackWorthy`). Guard shapes
+  // (rateLimited/inFlight) report "no rotation" without opening a browser.
   async refresh(profile: string): Promise<RotationResult> {
     if (!this.deps.cooldown.canRotate(profile)) {
       this.deps.logger.debug(
@@ -309,23 +309,17 @@ export class CookieSession {
     const { cookies } = await this.deps.cookieStore.load(profile);
     const baseline = findRoutableCookieValue(cookies, PSIDTS_COOKIE_NAME);
 
-    let l1: L1RotationResult;
-    try {
-      l1 = await this.deps.rotationClient.rotate(profile);
-    } catch (err) {
-      // The client's contract is never-throw; a contract violation degrades
-      // to "L1 failed" so the browser rung still gets its chance.
-      this.deps.logger.warn(
-        `Manual refresh L1 rung threw for profile '${profile}': ${err}; falling back to the browser rung`,
-      );
-      l1 = {
-        rotated: false,
-        error: new RotationRequestError(
-          `Manual refresh RotateCookies rung threw for profile '${profile}'`,
-          err instanceof Error ? err : undefined,
-        ),
-      };
-    }
+    const { l1, runBrowser } = await attemptL1(() => this.deps.rotationClient.rotate(profile), {
+      profile,
+      label: "Manual refresh",
+      onThrow: (err) => {
+        // The client's contract is never-throw; a contract violation degrades
+        // to "L1 failed" so the browser rung still gets its chance.
+        this.deps.logger.warn(
+          `Manual refresh L1 rung threw for profile '${profile}': ${err}; falling back to the browser rung`,
+        );
+      },
+    });
 
     if (l1.rotated) {
       this.deps.cooldown.record(profile);
@@ -335,7 +329,7 @@ export class CookieSession {
       return { rotated: true };
     }
 
-    if (!browserFallbackWorthy(l1)) {
+    if (!runBrowser) {
       this.deps.logger.debug(
         `Manual refresh for profile '${profile}': L1 rotation recently handled or in flight; no rotation performed`,
       );
@@ -462,26 +456,12 @@ export class CookieSession {
   // policy's row-aware predicates apply to them directly. Requirement
   // decisions route through cookie-policy.ts so the gate and the validator
   // backstop cannot drift apart.
-  private captureSatisfied(cookies: Cookie[]): boolean {
-    const psidRoutable = cookies.some(
-      (c) => c.name === PSID_COOKIE_NAME && isRoutableTo(c, GEMINI_APP_URL),
-    );
-    if (!psidRoutable) {
-      return false;
-    }
-    if (!hasRequiredOsid(new Set(cookies.map((c) => c.name)), cookies)) {
-      return false;
-    }
-    const psidtsRoutable = cookies.some(
-      (c) => c.name === PSIDTS_COOKIE_NAME && isRoutableTo(c, GEMINI_APP_URL),
-    );
-    return psidtsRoutable || secondaryBindingIsLive(cookies);
-  }
-
-  // Names precisely which gate requirement the last observed rows fail, for
-  // the deadline guidance (ticket #44 item 3). Mirrors captureSatisfied
-  // clause by clause.
-  private missingCaptureRequirements(cookies: Cookie[]): string[] {
+  //
+  // ONE gate function (review consolidation 2026-12-05): `ok` drives the
+  // accept decision and `missing` holds the requirement labels for the
+  // deadline guidance — previously two methods mirrored each other clause by
+  // clause and could drift.
+  private captureGate(cookies: Cookie[]): { ok: boolean; missing: string[] } {
     const missing: string[] = [];
     if (!cookies.some((c) => c.name === PSID_COOKIE_NAME && isRoutableTo(c, GEMINI_APP_URL))) {
       missing.push(`a gemini-routable ${PSID_COOKIE_NAME}`);
@@ -498,7 +478,7 @@ export class CookieSession {
     if (!psidtsRoutable && !secondaryBindingIsLive(cookies)) {
       missing.push(`${PSIDTS_COOKIE_NAME} (required unless the secondary binding is live)`);
     }
-    return missing;
+    return { ok: missing.length === 0, missing };
   }
 
   private async waitForGate(session: string, timeoutMs: number): Promise<void> {
@@ -510,7 +490,7 @@ export class CookieSession {
       try {
         const cookies = await this.deps.driver.cookieList(session);
         lastObserved = cookies;
-        if (this.captureSatisfied(cookies)) {
+        if (this.captureGate(cookies).ok) {
           return;
         }
         for (const c of cookies) {
@@ -532,7 +512,7 @@ export class CookieSession {
       }
       if (Date.now() >= deadline) {
         if (sawAuthCookie && lastObserved !== null) {
-          const missing = this.missingCaptureRequirements(lastObserved).join("; ");
+          const missing = this.captureGate(lastObserved).missing.join("; ");
           const scopes = [...observedScopes].join(", ") || "(none)";
           throw new LoginUnroutableError(
             `Authentication timed out without a capturable session — missing: ${missing || "(unspecified)"}. ` +
