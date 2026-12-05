@@ -10,7 +10,7 @@ import { CookieStore } from "../../src/auth/cookie-store.ts";
 import { makeRunnerLock } from "../../src/auth/refresh-runner-lock.ts";
 import { spawnDetachedRefreshRunner } from "../../src/auth/refresh-runner.ts";
 import { RecoveryRung } from "../../src/auth/recovery.ts";
-import { freshFullJar } from "./fixtures.ts";
+import { postNovFullJar } from "./fixtures.ts";
 import { TEST_DIR, setupIsolation, teardownIsolation, makeSessionDeps, makeSession, psidtsValue, withPsidts, makeLogger } from "./harness.ts";
 
 beforeEach(setupIsolation);
@@ -62,7 +62,7 @@ describe("auth-regression: spawn gate", () => {
 describe("auth-regression: recovery de-race", () => {
   test("recover awaits the in-flight rotation and re-arms without the recovery rung", async () => {
     const store = new CookieStore();
-    await store.saveFullJar("p", freshFullJar());
+    await store.saveFullJar("p", postNovFullJar());
     const recovery = { recover: mock(async () => { throw new Error("recovery rung must not run"); }) };
     const deps = makeSessionDeps({
       cookieStore: {
@@ -79,7 +79,7 @@ describe("auth-regression: recovery de-race", () => {
 
     const rotated = `recovered-${Date.now()}`;
     const timer = setTimeout(async () => {
-      await store.saveFullJar("p", withPsidts(freshFullJar(), rotated));
+      await store.saveFullJar("p", withPsidts(postNovFullJar(), rotated));
     }, 20);
 
     const armed = await session.recover("p");
@@ -92,8 +92,8 @@ describe("auth-regression: recovery de-race", () => {
 
   test("recover falls through to the rung when no rotation lands", async () => {
     const store = new CookieStore();
-    await store.saveFullJar("p", freshFullJar());
-    const recovery = { recover: mock(async () => ({ secure_1psid: "psid", secure_1psidts: "rung-ts", cookies: freshFullJar() })) };
+    await store.saveFullJar("p", postNovFullJar());
+    const recovery = { recover: mock(async () => ({ secure_1psid: "psid", secure_1psidts: "rung-ts", cookies: postNovFullJar() })) };
     const deps = makeSessionDeps({
       cookieStore: {
         load: (p: string) => store.load(p),
@@ -113,7 +113,7 @@ describe("auth-regression: recovery de-race", () => {
   });
 
   test("recover passthrough when no rotation was ever armed", async () => {
-    const recovery = { recover: mock(async () => ({ secure_1psid: "psid", secure_1psidts: "rung-ts", cookies: freshFullJar() })) };
+    const recovery = { recover: mock(async () => ({ secure_1psid: "psid", secure_1psidts: "rung-ts", cookies: postNovFullJar() })) };
     const session = makeSession(makeSessionDeps({ recovery }));
 
     const armed = await session.recover("p");
@@ -128,12 +128,12 @@ describe("auth-regression: recovery session name + wait ceiling", () => {
     // One jar, generated once: the load fake serves it and the assertion reads
     // it, so the Date.now()-derived psidts suffix cannot tick between
     // recover()-time and assert-time (CI flake, run 32223428823).
-    const jar = freshFullJar();
+    const jar = postNovFullJar();
     const rotatePsidts = mock(async () => ({ rotated: true }));
     const rung = new RecoveryRung({
       refresher: { rotatePsidts },
       cookieStore: { load: mock(async () => ({ cookies: jar })) },
-      rearm: mock(async () => ({ secure_1psid: "psid", secure_1psidts: "ts", cookies: freshFullJar() })),
+      rearm: mock(async () => ({ secure_1psid: "psid", secure_1psidts: "ts", cookies: postNovFullJar() })),
       logger: makeLogger() as never,
     });
 
@@ -152,7 +152,7 @@ describe("auth-regression: recovery session name + wait ceiling", () => {
   test("rotation failure names the signed-out-server-side condition", async () => {
     const rung = new RecoveryRung({
       refresher: { rotatePsidts: mock(async () => ({ rotated: false })) },
-      cookieStore: { load: mock(async () => ({ cookies: freshFullJar() })) },
+      cookieStore: { load: mock(async () => ({ cookies: postNovFullJar() })) },
       rearm: mock(async () => { throw new Error("unreachable"); }),
       logger: makeLogger() as never,
     });

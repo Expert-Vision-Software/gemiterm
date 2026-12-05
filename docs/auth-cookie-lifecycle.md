@@ -880,6 +880,62 @@ do not re-litigate them.
     only; capture/persistence keep filtering by domain only.
   - Invariant coverage: tests/auth-regression/invariant-cookie-policy.test.ts,
     tests/auth/cookie-policy.test.ts.
+  - T3 sub-entry — validator tier-1 gate rewritten onto the policy module
+    (`src/auth/cookie-validation.ts`; OSID strictness per decision #48: hard
+    raise with an actionable message). `CookieValidator.validate` now raises
+    `SessionValidationError` on any `missingRequiredCookies` hit: absent
+    `__Secure-1PSID` (unchanged message), absent `SID` (new explicit raise,
+    same shape), absent host-only `OSID` @ `gemini.google.com` (names the
+    cookie, the domain, `__Secure-OSID` non-substitution, and
+    `Run 'gemiterm auth' to authenticate.`), and absent `__Secure-1PSIDTS`
+    when the secondary binding is incomplete or expired (the waiver no longer
+    applies). The routability raise (`expired or not routable … present
+    scopes: […]`) now fires ONLY while PSIDTS is required (binding not live
+    per `secondaryBindingIsLive` over the storage rows); a live binding
+    waives both PSIDTS presence and any routability expectation on its rows
+    (ablation row 2). Tier-2 companion warn-once code is unchanged; note it
+    is now unreachable through `validate()` because SID is both tier-1 and a
+    companion name, so every tier-1-valid jar carries a companion.
+  - T3 sub-entry — SDK wire surface (the "hidden second break"): the SDK
+    client no longer receives PSID(+PSIDTS) only. `toSdkCookieConfig`
+    (`src/auth/cookie-session.ts`) now hands over `routableCookies` = every
+    jar row routable to `GEMINI_APP_URL`, computed by the new shared
+    `routableCookieRows` helper in `cookie-validation.ts` — the exact row set
+    `session-classifier.ts:buildCookieHeader` sends on its probe, so the
+    classifier header and the SDK header cannot drift (no-drift invariant).
+    `gemini-client-wrapper.ts` populates `client.cookies` from that row set
+    (the SDK flattens it into one Cookie header per request; live-validated
+    shape: 200 + SNlM0e on gemini.google.com with exactly such a header),
+    and `forProfile` passes the row set through. The CLI loader/cache
+    construction sites (`src/cli/index.ts`) use `toSdkCookieConfig` instead
+    of hand-flattening. Arming/cache semantics unchanged: `lastArm`,
+    `ensureSession` staleness, and the default-client cache still key on the
+    routable PSIDTS value (or null) — only the wire surface changed.
+  - T3 sub-entry — status surface: `isActive`
+    (`src/infrastructure/storage.ts`) is binding-aware via the policy module
+    instead of name-only PSID+PSIDTS: active = `__Secure-1PSID` + `SID` +
+    tier-1 OSID row present AND (`__Secure-1PSIDTS` present OR
+    `secondaryBindingIsLive(rows)`). `getCookieExpiryTimestamp` untouched.
+  - T3 deliberate re-pins (old contract → new contract, all disclosed):
+    legacy pre-Nov jars without SID/OSID (2-cookie shape, `freshFullJar`,
+    `trimmedFourCookieJar`) now fail validation and the capture backstop
+    rejects OSID-less state-save payloads, so the trimmed 4-cookie artifact
+    capture flips from "persisted as-is" to rejected
+    `LoginUnroutableError` with the pre-existing jar byte-preserved; the
+    no-name-filter capture invariant re-pins on the post-Nov full jar.
+  - T3 invariant coverage: tests/auth-regression/
+    invariant-validator-contract.test.ts (post-Nov fixture ablation
+    contracts: `postNovFullJar` passes, `bindingOnlyNoPsidtsJar` passes,
+    `noOsidJar` fails naming OSID+domain+remedy, `expiredBindingJar` fails
+    via the PSIDTS-required path), tests/auth-regression/
+    invariant-sdk-wire-surface.test.ts (new: no-drift config/row pin for
+    `postNovFullJar`, `bindingOnlyNoPsidtsJar` and a youtube-scope-trap jar;
+    wrapper `client.cookies` population incl. the PSIDTS-null case; arming
+    semantics unchanged), tests/auth/cookie-validation.test.ts (matrix),
+    tests/auth/cookie-session.test.ts, tests/auth/rotation-wait-completion
+    .test.ts, tests/infrastructure/storage.test.ts,
+    tests/services/gemini-client-wrapper.test.ts,
+    tests/auth-regression/invariant-capture-integrity.test.ts.
 
 - **2026-08-15** — initial version. Embeds the 2026-08-15 ablation study
   (validated): PSIDTS as sole individually-required cookie, PSIDTS

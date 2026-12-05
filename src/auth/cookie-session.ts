@@ -5,7 +5,7 @@ import { AuthenticationError, LoginCancelledError, LoginTimeoutError, LoginUnrou
 import { getDefaultProfileName } from "../infrastructure/config.ts";
 import { validateProfileName } from "../infrastructure/validators.ts";
 import { isRunningElevated, ElevationError } from "../infrastructure/elevation.ts";
-import { CookieValidator, findRoutableCookieValue, isRoutableTo } from "./cookie-validation.ts";
+import { CookieValidator, findRoutableCookieValue, isRoutableTo, routableCookieRows } from "./cookie-validation.ts";
 import { CookieStore } from "./cookie-store.ts";
 import { RotationCooldown, type RotationCooldownSeam } from "./rotation-cooldown.ts";
 import { SessionKeepalive, type SessionKeepaliveOptions } from "./session-keepalive.ts";
@@ -46,6 +46,21 @@ export interface ArmedSession {
   cookies: Cookie[];
 }
 
+/**
+ * The wire surface handed to the gemini-web-sdk client (spec #38, ticket #41).
+ * `routableCookies` is EVERY jar row routable to the Gemini app URL — the same
+ * set `session-classifier.ts:buildCookieHeader` sends on its probe — because
+ * Google's 2026-11-20 change makes the app host 302 unless the full cookie set
+ * (host-only `OSID` included) is presented. `secure1psid`/`secure1psidts`
+ * remain the arming key: the cache and rotation waits compare the routable
+ * PSIDTS value (or null), not the full row set.
+ */
+export interface SdkCookieConfig {
+  secure1psid: string;
+  secure1psidts: string | null;
+  routableCookies: Cookie[];
+}
+
 export interface CaptureDriver {
   openHeaded(url: string, profile: string, session?: string): Promise<void>;
   cookieList(session: string): Promise<Cookie[]>;
@@ -82,10 +97,11 @@ function arm(cookies: Cookie[]): ArmedSession {
   };
 }
 
-export function toSdkCookieConfig(cookies: Cookie[]): { secure1psid: string; secure1psidts: string | null } {
+export function toSdkCookieConfig(cookies: Cookie[]): SdkCookieConfig {
   return {
     secure1psid: findRoutableCookieValue(cookies, PSID_COOKIE_NAME) ?? "",
     secure1psidts: findRoutableCookieValue(cookies, PSIDTS_COOKIE_NAME),
+    routableCookies: routableCookieRows(cookies),
   };
 }
 
@@ -462,7 +478,7 @@ export interface CreateCookieSessionDeps {
   listProfiles: () => Promise<string[]>;
   spawnRefreshRunner?: (profile: string) => void | Promise<void>;
   createProbeClient: (
-    config: { secure1psid: string; secure1psidts: string | null },
+    config: SdkCookieConfig,
     profile: string,
   ) => ProbeClient | Promise<ProbeClient>;
 }

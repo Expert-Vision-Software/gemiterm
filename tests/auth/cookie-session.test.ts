@@ -34,11 +34,18 @@ function cookie(name: string, value: string, domain = ".google.com", expires = M
   return { name, value, domain, path: "/", expires, httpOnly: true, secure: true, sameSite: "Lax" };
 }
 
-const GATE_JAR = [cookie("__Secure-1PSID", "psid"), cookie("__Secure-1PSIDTS", "ts")];
+// Tier-1-valid jars under the post-2026-11-20 policy (spec #38): PSID + SID +
+// host-only OSID @ gemini.google.com, PSIDTS present. The 2-cookie pre-#38
+// shape no longer arms (pinned below).
+const GATE_JAR = [
+  cookie("__Secure-1PSID", "psid"),
+  cookie("__Secure-1PSIDTS", "ts"),
+  cookie("SID", "sid"),
+  cookie("OSID", "osid", "gemini.google.com"),
+];
 
 const FULL_JAR = [
   ...GATE_JAR,
-  cookie("SID", "sid"),
   cookie("HSID", "hsid"),
   cookie("NID", "nid"),
   cookie("YT", "yt", ".youtube.com"),
@@ -148,10 +155,12 @@ describe("CookieSession.ensureSession", () => {
     expect(deps.spawnRefreshRunner).toHaveBeenCalledTimes(1);
   });
 
-  test("legacy 2-cookie jar arms without error", async () => {
-    const deps = makeDeps({ cookieStore: makeStore(GATE_JAR) });
+  test("legacy pre-#38 2-cookie jar (no SID/OSID) now rejects with the typed validation error", async () => {
+    // Deliberate re-pin (spec #38, ticket #41): the historical 2-cookie jar
+    // armed under the old name-only contract; SID + OSID are tier-1 now.
+    const deps = makeDeps({ cookieStore: makeStore([cookie("__Secure-1PSID", "psid"), cookie("__Secure-1PSIDTS", "ts")]) });
     const session = makeSession(deps);
-    await expect(session.ensureSession("p")).resolves.toHaveProperty("secure_1psid", "psid");
+    await expect(session.ensureSession("p")).rejects.toBeInstanceOf(SessionValidationError);
   });
 
   test("invalid jar rejects with the typed validation error", async () => {
@@ -166,6 +175,8 @@ describe("CookieSession.ensureSession", () => {
       cookie("__Secure-1PSID", "yt-psid", ".youtube.com"),
       cookie("__Secure-1PSID", "g-psid", ".google.com"),
       cookie("__Secure-1PSIDTS", "g-ts", ".google.com"),
+      cookie("SID", "g-sid", ".google.com"),
+      cookie("OSID", "g-osid", "gemini.google.com"),
     ];
     const deps = makeDeps({ cookieStore: makeStore(multiScope) });
     const session = makeSession(deps);
@@ -178,19 +189,44 @@ describe("CookieSession.ensureSession", () => {
 });
 
 describe("toSdkCookieConfig", () => {
-  test("selects the cookie routable to gemini.google.com, not the youtube.com sibling", () => {
-    const jar = [
-      cookie("__Secure-1PSIDTS", "yt-ts", ".youtube.com"),
-      cookie("__Secure-1PSID", "yt-psid", ".youtube.com"),
-      cookie("__Secure-1PSID", "g-psid", ".google.com"),
-      cookie("__Secure-1PSIDTS", "g-ts", ".google.com"),
-    ];
-    expect(toSdkCookieConfig(jar)).toEqual({ secure1psid: "g-psid", secure1psidts: "g-ts" });
+  test("selects the routable PSID/PSIDTS and hands over the full routable row set", () => {
+    const ytTs = cookie("__Secure-1PSIDTS", "yt-ts", ".youtube.com");
+    const ytPsid = cookie("__Secure-1PSID", "yt-psid", ".youtube.com");
+    const gPsid = cookie("__Secure-1PSID", "g-psid", ".google.com");
+    const gTs = cookie("__Secure-1PSIDTS", "g-ts", ".google.com");
+    const gSid = cookie("SID", "g-sid", ".google.com");
+    const osid = cookie("OSID", "g-osid", "gemini.google.com");
+    const third = cookie("THIRD", "x", ".example.com");
+    const jar = [ytTs, ytPsid, gPsid, gTs, gSid, osid, third];
+
+    expect(toSdkCookieConfig(jar)).toEqual({
+      secure1psid: "g-psid",
+      secure1psidts: "g-ts",
+      // Every gemini-routable row in jar order — the classifier's header set —
+      // with the youtube-scoped and off-domain rows excluded.
+      routableCookies: [gPsid, gTs, gSid, osid],
+    });
   });
 
-  test("falls back to any name match when nothing is routable", () => {
+  test("falls back to any name match when nothing is routable; the routed row set is then empty", () => {
     const jar = [cookie("__Secure-1PSID", "x", ".example.com")];
-    expect(toSdkCookieConfig(jar)).toEqual({ secure1psid: "x", secure1psidts: null });
+    expect(toSdkCookieConfig(jar)).toEqual({
+      secure1psid: "x",
+      secure1psidts: null,
+      routableCookies: [],
+    });
+  });
+
+  test("PSIDTS-less binding-live jar wires the binding rows with a null psidts key", () => {
+    const jar = [
+      cookie("__Secure-1PSID", "p", ".google.com"),
+      cookie("SID", "s", ".google.com"),
+      cookie("OSID", "o", "gemini.google.com"),
+      cookie("LSID", "l", "accounts.google.com"),
+    ];
+    const config = toSdkCookieConfig(jar);
+    expect(config.secure1psidts).toBeNull();
+    expect(config.routableCookies.map((c) => c.name)).toEqual(["__Secure-1PSID", "SID", "OSID"]);
   });
 });
 
@@ -386,7 +422,12 @@ describe("CookieSession delegation", () => {
 });
 
 describe("createCookieSession factory", () => {
-  test("wires real collaborators; probe path loads jar and delegates to the probe client", async () => {
+  test(
+    "wires real collaborators; probe path loads jar and delegates to the probe client",
+    // This test drives the classifier's default fetch against the live app
+    // host several times (~1MB pages); bun's 5s default per-test budget is
+    // too tight when upstream latency spikes (pre-existing flake, 2026-12-05).
+    async () => {
     const jar = [cookie("__Secure-1PSID", "psid"), cookie("__Secure-1PSIDTS", "ts")];
     const dir = join(TEST_DIR, "profiles", "facade-p");
     mkdirSync(dir, { recursive: true });
@@ -414,7 +455,9 @@ describe("createCookieSession factory", () => {
     expect(await session.findProfileForConversation("c1")).toBe("facade-p");
     expect(await session.findProfileForConversation("missing")).toBeNull();
     expect(listChats).toHaveBeenCalled();
-  });
+    },
+    30_000,
+  );
 });
 
 describe("CookieSession.createKeepalive (fix-3b)", () => {

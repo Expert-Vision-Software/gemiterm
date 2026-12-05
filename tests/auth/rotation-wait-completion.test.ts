@@ -5,11 +5,18 @@ import { makeRunnerLockObserver, type RunnerLockIo, type RunnerLockObserver } fr
 import { RotationCooldown } from "../../src/auth/rotation-cooldown.ts";
 import { CookieValidator } from "../../src/auth/cookie-validation.ts";
 
-function cookie(name: string, value: string): Cookie {
-  return { name, value, domain: ".google.com", path: "/", expires: Math.floor(Date.now() / 1000) + 3600, httpOnly: true, secure: true, sameSite: "Lax" };
+function cookie(name: string, value: string, domain = ".google.com"): Cookie {
+  return { name, value, domain, path: "/", expires: Math.floor(Date.now() / 1000) + 3600, httpOnly: true, secure: true, sameSite: "Lax" };
 }
 
-const JAR = [cookie("__Secure-1PSID", "psid"), cookie("__Secure-1PSIDTS", "ts")];
+// Tier-1-valid jar under the post-2026-11-20 policy (spec #38): ensureSession
+// validates SID + host-only OSID now.
+const JAR = [
+  cookie("__Secure-1PSID", "psid"),
+  cookie("__Secure-1PSIDTS", "ts"),
+  cookie("SID", "sid"),
+  cookie("OSID", "osid", "gemini.google.com"),
+];
 
 function withTs(jar: Cookie[], value: string): Cookie[] {
   return jar.map((c) => (c.name === "__Secure-1PSIDTS" ? { ...c, value } : c));

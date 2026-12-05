@@ -8,7 +8,7 @@
 import { describe, test, expect, beforeEach, afterEach, mock } from "bun:test";
 import { resolveProfile } from "../../src/cli/utils/profile-resolution.ts";
 import { CookieStore } from "../../src/auth/cookie-store.ts";
-import { freshFullJar } from "./fixtures.ts";
+import { postNovFullJar } from "./fixtures.ts";
 import {
   TEST_DIR,
   setupIsolation,
@@ -45,14 +45,14 @@ async function makeArmedSession(store: CookieStore, opts: { stale: boolean; rota
 describe("auth-regression: explicit -p arm-and-await", () => {
   test("explicit profile arms, awaits the in-flight rotation, reclassifies live, and proceeds", async () => {
     const store = new CookieStore();
-    await store.saveFullJar("stale", freshFullJar());
+    await store.saveFullJar("stale", postNovFullJar());
     const { session, deps } = await makeArmedSession(store, { stale: true, profileName: "stale" });
 
     deps.classifier.classify = mock(async () => "live" as const);
 
     const rotated = `rotated-${Date.now()}`;
     const timer = setTimeout(async () => {
-      await store.saveFullJar("stale", withPsidts(freshFullJar(), rotated));
+      await store.saveFullJar("stale", withPsidts(postNovFullJar(), rotated));
     }, 20);
 
     const ctx = {
@@ -73,7 +73,7 @@ describe("auth-regression: explicit -p arm-and-await", () => {
 
   test("explicit fresh profile short-circuits the wait and never spawns", async () => {
     const store = new CookieStore();
-    await store.saveFullJar("fresh", freshFullJar());
+    await store.saveFullJar("fresh", postNovFullJar());
     const { session, deps } = await makeArmedSession(store, { stale: false, profileName: "fresh" });
 
     const ctx = {
@@ -90,7 +90,7 @@ describe("auth-regression: explicit -p arm-and-await", () => {
 
   test("unknown explicit profile fails fast without arming", async () => {
     const store = new CookieStore();
-    await store.saveFullJar("real", freshFullJar());
+    await store.saveFullJar("real", postNovFullJar());
     const { session, deps } = await makeArmedSession(store, { stale: true, profileName: "real" });
 
     const ctx = {

@@ -13,7 +13,7 @@ import { getDefaultProfileName, listProfiles } from "../infrastructure/config.ts
 import { getPackageJson } from "../infrastructure/path-utils.ts";
 import { parseGlobalArgs, printVersion, printHelp } from "../infrastructure/cli-parser.ts";
 import { AuthenticationError, LoginCancelledError, LoginUnroutableError } from "../core/errors.ts";
-import { createCookieSession } from "../auth/cookie-session.ts";
+import { createCookieSession, toSdkCookieConfig } from "../auth/cookie-session.ts";
 import type { CookieSession } from "../auth/cookie-session.ts";
 
 const pkgPromise = getPackageJson(import.meta.url);
@@ -33,13 +33,7 @@ async function setupServices(): Promise<CliServices> {
   const cookieSession = createCookieSession({
     logger,
     listProfiles,
-    createProbeClient: (config, profile) =>
-      new GeminiClientService(
-        { secure1psid: config.secure1psid, secure1psidts: config.secure1psidts },
-        logger,
-        undefined,
-        profile,
-      ),
+    createProbeClient: (config, profile) => new GeminiClientService(config, logger, undefined, profile),
   });
 
   const profileLifecycle = new ProfileLifecycle({
@@ -48,9 +42,12 @@ async function setupServices(): Promise<CliServices> {
     logger,
   });
 
+  // The loader hands over the FULL sdk wire config (toSdkCookieConfig): the
+  // whole gemini-routable row set, not just PSID(+PSIDTS) — post-2026-11-20
+  // the app host 302s without the full header (spec #38, ticket #41).
   const profileCookieLoader = async (profileName: string) => {
     const armed = await cookieSession.ensureSession(profileName);
-    return { secure1psid: armed.secure_1psid, secure1psidts: armed.secure_1psidts };
+    return toSdkCookieConfig(armed.cookies);
   };
 
   // Default-client cache revalidation (fix-8, gap 4): the SDK client bakes
@@ -64,7 +61,7 @@ async function setupServices(): Promise<CliServices> {
     loadArmed: async (profileName) => await cookieSession.ensureSession(profileName),
     construct: (armed, profileName) =>
       new GeminiClientService(
-        { secure1psid: armed.secure_1psid, secure1psidts: armed.secure_1psidts },
+        toSdkCookieConfig(armed.cookies),
         logger,
         profileCookieLoader,
         profileName,

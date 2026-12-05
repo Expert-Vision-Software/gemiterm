@@ -1,6 +1,6 @@
 import type { Cookie, SessionState } from "../core/types.ts";
 import { CookieStore } from "./cookie-store.ts";
-import { isRoutableTo } from "./cookie-validation.ts";
+import { routableCookieRows } from "./cookie-validation.ts";
 import { GEMINI_APP_URL, hasAnyExtractedInitToken } from "./auth-constants.ts";
 
 const USER_AGENT =
@@ -31,9 +31,11 @@ async function defaultFetchInitHtml(cookieHeader: string): Promise<string> {
   return await res.text();
 }
 
+// The probe header is the shared routing computation (cookie-validation.ts:
+// routableCookieRows) — the SDK wire surface must send the SAME row set, so
+// classifier and wrapper cannot drift apart (spec #38, ticket #41).
 export function buildCookieHeader(cookies: Cookie[], url: string): string {
-  return cookies
-    .filter((c) => isRoutableTo(c, url))
+  return routableCookieRows(cookies, url)
     .map((c) => `${c.name}=${c.value}`)
     .join("; ");
 }

@@ -10,14 +10,21 @@ import {
   setDefaultProfileName,
   listProfiles,
 } from "./config.ts";
+import { missingRequiredCookies } from "../auth/cookie-policy.ts";
 
 interface StorageState {
   cookies: Cookie[];
 }
 
+// Binding-aware status gate (spec #38, ticket #41), routed through the shared
+// policy module so status cannot drift from the validator: active = the
+// tier-1 set (__Secure-1PSID + SID + host-only OSID @ gemini.google.com) is
+// present AND (__Secure-1PSIDTS present OR the secondary binding is live).
+// missingRequiredCookies encodes exactly that conjunction when storage rows
+// are passed (row/domain-aware OSID, liveness-aware PSIDTS waiver).
 function validateCookies(cookies: Cookie[]): boolean {
   const names = new Set(cookies.map((c) => c.name));
-  return names.has("__Secure-1PSID") && names.has("__Secure-1PSIDTS");
+  return missingRequiredCookies(names, cookies).size === 0;
 }
 
 function getCookieExpiryTimestamp(cookies: Cookie[]): number | null {

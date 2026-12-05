@@ -9,7 +9,7 @@ import { readFileSync } from "node:fs";
 import type { Cookie } from "../../src/core/types.ts";
 import { CookieStore } from "../../src/auth/cookie-store.ts";
 import { runWithRotationRetry } from "../../src/cli/utils/rotation-await.ts";
-import { freshFullJar } from "./fixtures.ts";
+import { postNovFullJar } from "./fixtures.ts";
 import {
   TEST_DIR,
   setupIsolation,
@@ -34,7 +34,7 @@ const STALE_MTIME = () => new Date(Date.now() - 45 * 60 * 1000);
 describe("auth-regression: read commands await in-flight rotation", () => {
   test("the retry helper recovers when the detached rotation lands, spawning nothing extra", async () => {
     const store = new CookieStore();
-    await store.saveFullJar("p", freshFullJar());
+    await store.saveFullJar("p", postNovFullJar());
     const deps = makeSessionDeps({
       cookieStore: {
         load: (p: string) => store.load(p),
@@ -51,7 +51,7 @@ describe("auth-regression: read commands await in-flight rotation", () => {
 
     const rotated = `rotated-${Date.now()}`;
     const timer = setTimeout(async () => {
-      await store.saveFullJar("p", withPsidts(freshFullJar(), rotated));
+      await store.saveFullJar("p", withPsidts(postNovFullJar(), rotated));
     }, 20);
 
     const errSpy = spyOn(console, "error").mockImplementation(() => {});
@@ -75,7 +75,7 @@ describe("auth-regression: read commands await in-flight rotation", () => {
 
   test("the retry helper times out, falls through, and spawns nothing", async () => {
     const store = new CookieStore();
-    const baseline = freshFullJar();
+    const baseline = postNovFullJar();
     await store.saveFullJar("p", baseline);
     const deps = makeSessionDeps({
       cookieStore: {

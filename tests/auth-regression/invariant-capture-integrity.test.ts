@@ -10,7 +10,7 @@ import { RotationCooldown } from "../../src/auth/rotation-cooldown.ts";
 import { RecoveryRung } from "../../src/auth/recovery.ts";
 import { PlaywrightCliError } from "../../src/services/playwright-cli-driver.ts";
 import { LoginCancelledError, LoginTimeoutError, LoginUnroutableError } from "../../src/core/errors.ts";
-import { freshFullJar, trimmedFourCookieJar } from "./fixtures.ts";
+import { postNovFullJar, trimmedFourCookieJar } from "./fixtures.ts";
 import {
   TEST_DIR,
   setupIsolation,
@@ -44,7 +44,7 @@ function cookie(name: string, value: string, domain = ".google.com"): Cookie {
 
 describe("auth-regression: full-jar capture integrity", () => {
   test("capture persists every offered cookie; no name-subset filter can reduce it", async () => {
-    const fullJar = freshFullJar();
+    const fullJar = postNovFullJar();
     const persisted: Cookie[][] = [];
     const cookieStore = new CookieStore();
     const originalSave = cookieStore.saveFullJar.bind(cookieStore);
@@ -66,26 +66,33 @@ describe("auth-regression: full-jar capture integrity", () => {
     expect(disk.length).toBe(fullJar.length);
   });
 
-  test("trimmed 4-cookie jar is captured as-is (historical artifact)", async () => {
-    const trimmedJar = trimmedFourCookieJar();
-    const deps = makeSessionDeps({ driver: makeDriver(trimmedJar) });
-    await makeSession(deps).captureLogin("test-profile");
+  test("trimmed 4-cookie jar (pre-#38 artifact) is now rejected by the capture backstop; nothing persists", async () => {
+    // Deliberate re-pin (spec #38, ticket #41): the historical artifact shape
+    // (PSID/PSIDTS only, no SID/OSID) passed the old name-only validator. The
+    // post-Nov tier-1 gate rejects it at the pre-save backstop, so the
+    // capture fails as LoginUnroutableError and the pre-existing jar stays
+    // byte-for-byte. The no-name-filter invariant itself moved to the
+    // full-jar capture test above (post-Nov shape).
+    const cookieStore = new CookieStore();
+    await cookieStore.saveFullJar("test-profile", postNovFullJar());
+    const bytesBefore = readFileSync(jarPath("test-profile"), "utf-8");
 
-    const disk = JSON.parse(readFileSync(jarPath("test-profile"), "utf-8")).cookies as Cookie[];
-    expect(disk.length).toBe(4);
-    for (const c of disk) {
-      expect(["__Secure-1PSID", "__Secure-1PSIDTS"]).toContain(c.name);
-      expect([".google.com", ".youtube.com"]).toContain(c.domain);
-    }
+    const trimmedJar = trimmedFourCookieJar();
+    const deps = makeSessionDeps({ cookieStore, driver: makeDriver(trimmedJar) });
+    await expect(makeSession(deps).captureLogin("test-profile")).rejects.toBeInstanceOf(
+      LoginUnroutableError,
+    );
+
+    expect(readFileSync(jarPath("test-profile"), "utf-8")).toBe(bytesBefore);
   });
 });
 
 describe("auth-regression: PSIDTS rotation propagation", () => {
   test("facade refresh() propagates the rotated PSIDTS value to disk", async () => {
     const cookieStore = new CookieStore();
-    await cookieStore.saveFullJar("test-profile", freshFullJar());
+    await cookieStore.saveFullJar("test-profile", postNovFullJar());
     const rotatedValue = `rotated-psidts-${Date.now()}`;
-    const refresher = persistingRefresher(cookieStore, () => withPsidts(freshFullJar(), rotatedValue));
+    const refresher = persistingRefresher(cookieStore, () => withPsidts(postNovFullJar(), rotatedValue));
 
     const deps = makeSessionDeps({ cookieStore, refresher, cooldown: new RotationCooldown() });
     const result = await makeSession(deps).refresh("test-profile");
@@ -96,9 +103,9 @@ describe("auth-regression: PSIDTS rotation propagation", () => {
 
   test("recovery rung propagates the refreshed PSIDTS value to disk", async () => {
     const cookieStore = new CookieStore();
-    await cookieStore.saveFullJar("test-profile", freshFullJar());
+    await cookieStore.saveFullJar("test-profile", postNovFullJar());
     const recoveredValue = `recovered-psidts-${Date.now()}`;
-    const refresher = persistingRefresher(cookieStore, () => withPsidts(freshFullJar(), recoveredValue));
+    const refresher = persistingRefresher(cookieStore, () => withPsidts(postNovFullJar(), recoveredValue));
 
     // Real RecoveryRung; fakes only at the refresher seam (design.md D1).
     const recovery = new RecoveryRung({
@@ -143,7 +150,7 @@ describe("auth-regression: signed-out capture safety", () => {
 
   test("pre-existing jar is byte-unchanged on signed-out capture attempt", async () => {
     const cookieStore = new CookieStore();
-    await cookieStore.saveFullJar("test-profile", freshFullJar());
+    await cookieStore.saveFullJar("test-profile", postNovFullJar());
     const bytesBefore = readFileSync(jarPath("test-profile"), "utf-8");
 
     const deps = makeSessionDeps({ cookieStore, driver: makeDriver(anonymousJar()) });
@@ -156,7 +163,7 @@ describe("auth-regression: signed-out capture safety", () => {
 describe("auth-regression: capture cancellation on browser close", () => {
   test("browser closed mid-poll preserves on-disk jar byte-for-byte and persists nothing", async () => {
     const cookieStore = new CookieStore();
-    await cookieStore.saveFullJar("test-profile", freshFullJar());
+    await cookieStore.saveFullJar("test-profile", postNovFullJar());
     const bytesBefore = readFileSync(jarPath("test-profile"), "utf-8");
 
     const driver = makeDriver([]);
@@ -186,7 +193,7 @@ describe("auth-regression: capture gate routability (fix-7)", () => {
 
   test("youtube-scoped PSID/PSIDTS never satisfies the gate; existing jar byte-preserved", async () => {
     const cookieStore = new CookieStore();
-    await cookieStore.saveFullJar("test-profile", freshFullJar());
+    await cookieStore.saveFullJar("test-profile", postNovFullJar());
     const bytesBefore = readFileSync(jarPath("test-profile"), "utf-8");
 
     const driver = makeDriver(youtubeOnlyNamed());
@@ -203,13 +210,13 @@ describe("auth-regression: capture gate routability (fix-7)", () => {
 
   test("backstop: gate passes but state-save payload is unroutable; no persist; existing jar byte-preserved", async () => {
     const cookieStore = new CookieStore();
-    await cookieStore.saveFullJar("test-profile", freshFullJar());
+    await cookieStore.saveFullJar("test-profile", postNovFullJar());
     const bytesBefore = readFileSync(jarPath("test-profile"), "utf-8");
 
     // Gate sees a routable pair (gemini.google.com scope). state-save snapshot
     // comes back with only .youtube.com-scoped PSID/PSIDTS — the same shape the
     // gate (today) accepts, but the validator hard-rejects.
-    const routableForGate = freshFullJar();
+    const routableForGate = postNovFullJar();
     const stateOnlyYoutube = youtubeOnlyNamed();
 
     const driver = makeDriver(routableForGate, stateOnlyYoutube);
@@ -228,7 +235,7 @@ describe("auth-regression: capture gate routability (fix-7)", () => {
     // Confirms the deadline-error selection: never-saw-names stays the typed
     // timeout error; only saw-names-but-unroutable becomes LoginUnroutableError.
     const cookieStore = new CookieStore();
-    await cookieStore.saveFullJar("test-profile", freshFullJar());
+    await cookieStore.saveFullJar("test-profile", postNovFullJar());
     const bytesBefore = readFileSync(jarPath("test-profile"), "utf-8");
 
     const driver = makeDriver([cookie("SID", "s")]);

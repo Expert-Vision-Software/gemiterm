@@ -1538,4 +1538,85 @@ describe("GeminiClientService", () => {
 
 
   });
+
+  describe("SDK wire surface (spec #38, ticket #41)", () => {
+    function farFuture(): number {
+      return Math.floor(Date.now() / 1000) + 365 * 24 * 60 * 60;
+    }
+
+    function row(name: string, value: string, domain: string): Cookie {
+      return { name, value, domain, path: "/", expires: farFuture(), httpOnly: true, secure: true, sameSite: "Lax" };
+    }
+
+    test("client.cookies receives the full routed row set (host-only OSID included)", async () => {
+      const routableCookies = [
+        row("__Secure-1PSID", "psid-value", ".google.com"),
+        row("__Secure-1PSIDTS", "psidts-value", ".google.com"),
+        row("SID", "sid-value", ".google.com"),
+        row("OSID", "osid-value", "gemini.google.com"),
+        row("APISID", "apisid-value", ".google.com"),
+      ];
+      const d = installGeminiReverseMock({ chats: [] });
+
+      const { GeminiClientService } = await import("../../src/services/gemini-client-wrapper.ts");
+      const service = new GeminiClientService(
+        { secure1psid: "psid-value", secure1psidts: "psidts-value", routableCookies },
+        logger,
+        undefined,
+        undefined,
+        d,
+      );
+      await service.listChats();
+
+      const cookies = mockClientInstances[0]!.cookies as Record<string, string>;
+      expect(cookies["OSID"]).toBe("osid-value");
+      expect(cookies["SID"]).toBe("sid-value");
+      expect(cookies["APISID"]).toBe("apisid-value");
+      expect(cookies["__Secure-1PSID"]).toBe("psid-value");
+      expect(cookies["__Secure-1PSIDTS"]).toBe("psidts-value");
+    });
+
+    test("non-routable rows are never wired (the config carries only routed rows)", async () => {
+      const routableCookies = [row("__Secure-1PSID", "p", ".google.com"), row("OSID", "o", "gemini.google.com")];
+      const d = installGeminiReverseMock({ chats: [] });
+
+      const { GeminiClientService } = await import("../../src/services/gemini-client-wrapper.ts");
+      const service = new GeminiClientService(
+        { secure1psid: "p", secure1psidts: null, routableCookies },
+        logger,
+        undefined,
+        undefined,
+        d,
+      );
+      await service.listChats();
+
+      const cookies = mockClientInstances[0]!.cookies as Record<string, string>;
+      expect(cookies["OSID"]).toBe("o");
+      expect(cookies["__Secure-1PSID"]).toBe("p");
+      expect(cookies["__Secure-1PSIDTS"]).toBeUndefined();
+    });
+
+    test("forProfile hands the routed row set through to the per-profile client", async () => {
+      const routableCookies = [
+        row("__Secure-1PSID", "work-p", ".google.com"),
+        row("OSID", "work-osid", "gemini.google.com"),
+      ];
+      const loader: ProfileCookieLoader = async (_profile) => ({
+        secure1psid: "work-p",
+        secure1psidts: null,
+        routableCookies,
+      });
+      const d = installGeminiReverseMock({ chats: [] });
+
+      const { GeminiClientService } = await import("../../src/services/gemini-client-wrapper.ts");
+      const service = new GeminiClientService({ secure1psid: "factory-p" }, logger, loader, undefined, d);
+      const profileService = await service.forProfile("work");
+      await profileService.listChats();
+
+      expect(mockClientConstructorCallCount).toBe(2);
+      const cookies = mockClientInstances[1]!.cookies as Record<string, string>;
+      expect(cookies["__Secure-1PSID"]).toBe("work-p");
+      expect(cookies["OSID"]).toBe("work-osid");
+    });
+  });
 });

@@ -9,7 +9,7 @@ import type { Cookie } from "../../src/core/types.ts";
 import { CookieStore } from "../../src/auth/cookie-store.ts";
 import { makeRunnerLockObserver } from "../../src/auth/refresh-runner-lock.ts";
 import { getRefreshRunnerLockPath } from "../../src/infrastructure/path-utils.ts";
-import { freshFullJar } from "./fixtures.ts";
+import { postNovFullJar } from "./fixtures.ts";
 import { TEST_DIR, setupIsolation, teardownIsolation, makeSessionDeps, makeSession, psidtsValue, withPsidts } from "./harness.ts";
 
 beforeEach(setupIsolation);
@@ -27,7 +27,7 @@ const FRESH_MTIME = () => new Date();
 describe("auth-regression: await detached rotation", () => {
   test("fresh arm short-circuits the wait and never spawns", async () => {
     const store = new CookieStore();
-    await store.saveFullJar("p", freshFullJar());
+    await store.saveFullJar("p", postNovFullJar());
     const deps = makeSessionDeps({
       cookieStore: {
         load: (p: string) => store.load(p),
@@ -46,7 +46,7 @@ describe("auth-regression: await detached rotation", () => {
 
   test("stale arm records the baseline, spawns once, and the landed rotation re-arms", async () => {
     const store = new CookieStore();
-    await store.saveFullJar("p", freshFullJar());
+    await store.saveFullJar("p", postNovFullJar());
     const deps = makeSessionDeps({
       cookieStore: {
         load: (p: string) => store.load(p),
@@ -63,7 +63,7 @@ describe("auth-regression: await detached rotation", () => {
 
     const rotated = `rotated-${Date.now()}`;
     const timer = setTimeout(async () => {
-      await store.saveFullJar("p", withPsidts(freshFullJar(), rotated));
+      await store.saveFullJar("p", withPsidts(postNovFullJar(), rotated));
     }, 20);
 
     const refreshed = await session.waitForRotation("p");
@@ -79,7 +79,7 @@ describe("auth-regression: await detached rotation", () => {
 
   test("timeout resolves null, keeps the rotation in flight, and writes nothing", async () => {
     const store = new CookieStore();
-    const baselineJar = freshFullJar();
+    const baselineJar = postNovFullJar();
     await store.saveFullJar("p", baselineJar);
     const deps = makeSessionDeps({
       cookieStore: {
@@ -119,7 +119,7 @@ describe("auth-regression: rotation wait respects runner completion", () => {
 
   test("a released runner lock ends the wait instead of the full timeout", async () => {
     const store = new CookieStore();
-    const baselineJar = freshFullJar();
+    const baselineJar = postNovFullJar();
     await store.saveFullJar("p", baselineJar);
     writeFileSync(lockPath(), String(process.pid), "utf-8");
     const deps = makeSessionDeps({
@@ -152,7 +152,7 @@ describe("auth-regression: rotation wait respects runner completion", () => {
 
   test("a stale runner lock (older than the 120s window) ends the wait", async () => {
     const store = new CookieStore();
-    await store.saveFullJar("p", freshFullJar());
+    await store.saveFullJar("p", postNovFullJar());
     writeFileSync(lockPath(), String(process.pid), "utf-8");
     const backdated = new Date(Date.now() - 121_000);
     utimesSync(lockPath(), backdated, backdated);
@@ -179,7 +179,7 @@ describe("auth-regression: rotation wait respects runner completion", () => {
 
   test("a present fresh runner lock keeps the wait running to the timeout", async () => {
     const store = new CookieStore();
-    await store.saveFullJar("p", freshFullJar());
+    await store.saveFullJar("p", postNovFullJar());
     writeFileSync(lockPath(), String(process.pid), "utf-8");
     const deps = makeSessionDeps({
       cookieStore: {
