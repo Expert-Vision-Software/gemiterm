@@ -846,6 +846,41 @@ do not re-litigate them.
 
 ## Changelog
 
+- **2026-12-05** — cookie-policy module (spec #38, ticket #39). Symptom:
+  after Google's 2026-11-20 change every auth flow fails on healthy profiles —
+  `PSIDTS rotation timed out … (no change from baseline)` followed by the
+  fatal `Could not rotate __Secure-1PSIDTS … the browser session appears
+  signed out server-side` — because no code surface modeled the
+  live-validated rules: host-only `OSID` on `gemini.google.com` is tier-1
+  (ablation rows 3–6), and `__Secure-1PSIDTS` is optional while the secondary
+  binding is complete and unexpired (ablation row 2). Changes (T1 slice —
+  policy module only; later 2026-12-05 sub-entries extend it as T2–T7 wire
+  call sites):
+  - New pure policy module `src/auth/cookie-policy.ts` (the single shared
+    rule set, ported from notebooklm-py #2534 @d6344c73, adapted to Gemini):
+    `hasValidSecondaryBinding` (:42 — `OSID`, or `APISID`+`SAPISID` together
+    with bare `LSID`; the pair alone fails per notebooklm-py #1977),
+    `secondaryBindingIsLive` (:84 — completeness among unexpired rows; expiry
+    read like `isRoutableTo` at `src/auth/cookie-validation.ts:32`: epoch
+    seconds, `<=0`/absent = session cookie = live, malformed/non-numeric = row
+    does not count), `missingRequiredCookies` (:137 — tier-1
+    `__Secure-1PSID`+`SID`+`OSID`@`gemini.google.com`, row/domain-aware OSID
+    check when storage rows are passed with a best-effort name-only fallback;
+    `__Secure-1PSIDTS` reported missing only when absent AND the binding does
+    not hold), `rotateEligible` (:170 — `SID` + `OSID` or `APISID`+`SAPISID`,
+    deliberately without the LSID conjunct: the RotateCookies POST
+    precondition must not gate on the post-recovery condition, notebooklm-py
+    #2061).
+  - Constants `SID_COOKIE_NAME` (:5), `OSID_COOKIE_NAME` (:16),
+    `OSID_REQUIRED_DOMAIN` (:17), `SECONDARY_BINDING_TRIPLE_NAMES` (:18),
+    `SECONDARY_BINDING_PAIR_NAMES` (:19) in `src/auth/auth-constants.ts`.
+    `COMPANION_COOKIE_NAMES` keeps its pre-existing warn-set semantics —
+    OSID/LSID awareness lives in the policy module, not the companion set.
+  - No jar filtering introduced: the module exports requirement predicates
+    only; capture/persistence keep filtering by domain only.
+  - Invariant coverage: tests/auth-regression/invariant-cookie-policy.test.ts,
+    tests/auth/cookie-policy.test.ts.
+
 - **2026-08-15** — initial version. Embeds the 2026-08-15 ablation study
   (validated): PSIDTS as sole individually-required cookie, PSIDTS
   supersession as phantom root cause, RotateCookies PSIDTS-withholding,
