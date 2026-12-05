@@ -1138,6 +1138,59 @@ do not re-litigate them.
       cookie-session.test.ts (refresh L1-first + cooldown semantics).
       `invariant-bunx-only-invocation.test.ts` and
       `invariant-cross-os-profile-guard.test.ts` pass UNCHANGED.
+  - T6 slice (ticket #44) — login capture gate aligned to the post-Nov
+    policy; **reverses fix-7's accepted risk**. Rationale (notebooklm-py
+    #2534 + live ablation 2026-12-05): Google sign-in frequently does NOT
+    mint a `.google.com` PSIDTS, and host-only `OSID` on
+    `gemini.google.com` is the app-host requirement since 2026-11-20 — under
+    fix-7 the gate demanded a gemini-routable PSID/PSIDTS pair, so a healthy
+    binding-only capture hung for the whole budget and then failed with
+    `LoginUnroutableError`.
+    - `CookieSession.waitForGate` (`src/auth/cookie-session.ts`) now accepts
+      the capture iff the observed browser rows hold ALL of: a
+      gemini-routable `__Secure-1PSID` (unchanged); host-only `OSID` @
+      `gemini.google.com` via the policy module's `hasRequiredOsid` (now
+      exported; `__Secure-OSID` does not substitute — decision #48);
+      `__Secure-1PSIDTS` routable OR `secondaryBindingIsLive` over the
+      observed rows. The gate polls raw browser rows (domains/expiries
+      included), so the row-aware policy predicates apply to them directly.
+    - Pre-save backstop is now exactly `validator.validate(payload)` + jar
+      preservation on throw: the duplicate PSIDTS-specific rejection WAS the
+      old gate's routable-pair requirement and is gone with the rewrite —
+      gate and backstop share the one T3 rule set (no-drift).
+    - `LoginUnroutableError` guidance computes the missing requirements from
+      the last observed rows and names them precisely (`__Secure-1PSID` /
+      `OSID` @ `gemini.google.com` with the `__Secure-OSID` non-substitution /
+      `__Secure-1PSIDTS` required-unless-binding-live) plus the remedy
+      (reload the gemini.google.com/app page or re-run `gemiterm auth`). The
+      typed default message in `src/core/errors.ts` states the same
+      contract. The saw-evidence trigger widened from "PSID and PSIDTS both
+      named" to "any of PSID/PSIDTS/OSID named", so OSID-less and
+      binding-expired shapes get the actionable error instead of the
+      misleading "No auth cookies detected" `LoginTimeoutError`;
+      `LoginTimeoutError` itself (no gate cookie name ever observed)
+      unchanged.
+    - `confirm()` adds one dim line — `OSID @ gemini.google.com: ✅/❌ ·
+      secondary binding live/incomplete/expired`; output otherwise stable.
+    - Not touched (owned elsewhere): `recover()`/`recovery.ts` (T5),
+      `waitForRotation`, arming/staleness, driver argv.
+    - Fixture note: the T2 `bindingOnlyNoPsidtsJar` shape fits the observed
+      capture rows directly (every domain passes the domain-only filter,
+      far-future expiries), so no capture-specific fixture variant was
+      needed; the invariant drives gate → backstop → `saveFullJar` on it.
+    - Invariant coverage: tests/auth-regression/
+      invariant-capture-integrity.test.ts (new `capture gate policy
+      alignment` block: binding-only capture satisfies gate, backstop, and
+      persists the PSIDTS-less jar; OSID-less rows never satisfy the gate —
+      OSID-naming guidance, byte-preserved jar, state-save never read;
+      `__Secure-OSID` substitution never satisfies; expired binding rows
+      without PSIDTS never satisfy; the trimmed 4-cookie artifact re-pins
+      from backstop-rejected to GATE-rejected) + tests/auth/
+      cookie-session.test.ts (gate matrix: happy path unchanged, #2534 shape
+      accepts and persists, expired-PSIDTS-with-live-binding accepts, no-OSID
+      guidance, `__Secure-OSID`-only timeout, expired-binding guidance,
+      anonymous-only unchanged) + the T1/T3/T4 invariant files re-run
+      unchanged.
 
 - **2026-08-15** — initial version. Embeds the 2026-08-15 ablation study
   (validated): PSIDTS as sole individually-required cookie, PSIDTS

@@ -104,14 +104,16 @@ export function secondaryBindingIsLive(rows: Cookie[]): boolean {
  * express the domain half, so this is row/domain-aware whenever rows are
  * available; the name-only fallback (no rows) accepts bare `OSID` presence in
  * the name set and is best-effort only — callers that hold storage rows
- * should always pass them.
+ * should always pass them. Exported for the login capture gate, which polls
+ * raw browser rows and must apply the identical domain rule (spec #38,
+ * ticket #44).
  *
  * Tier-1 presence is deliberately expiry-agnostic (matching the name-only
  * PSID/SID presence checks and notebooklm-py's minimum-required-set
  * semantics); expiry awareness lives exclusively in the PSIDTS waiver via
  * {@link secondaryBindingIsLive}.
  */
-function hasRequiredOsid(names: Set<string>, rows?: Cookie[]): boolean {
+export function hasRequiredOsid(names: Set<string>, rows?: Cookie[]): boolean {
   if (rows === undefined) {
     return names.has(OSID_COOKIE_NAME);
   }

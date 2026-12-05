@@ -85,7 +85,7 @@ export class LoginCancelledError extends GemitermError {
 
 export class LoginUnroutableError extends GemitermError {
   constructor(
-    message = "Authentication did not produce gemini-routable cookies (no __Secure-1PSID/TS routable to https://gemini.google.com). Re-run 'gemiterm auth' and complete sign-in on the gemini.google.com page.",
+    message = "Authentication did not produce the required cookies (a gemini-routable __Secure-1PSID, OSID scoped to gemini.google.com — __Secure-OSID does not substitute — and __Secure-1PSIDTS unless the secondary binding is live). Reload the gemini.google.com/app page or re-run 'gemiterm auth' and complete sign-in.",
   ) {
     super(message);
     this.name = "LoginUnroutableError";

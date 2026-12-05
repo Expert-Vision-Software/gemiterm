@@ -19,10 +19,14 @@ import { RotationClient, browserFallbackWorthy, type RotationResult as L1Rotatio
 import { PlaywrightCliDriver, isBrowserClosedError } from "../services/playwright-cli-driver.ts";
 import {
   GEMINI_APP_URL,
+  OSID_COOKIE_NAME,
+  OSID_REQUIRED_DOMAIN,
   PSIDTS_COOKIE_NAME,
   PSID_COOKIE_NAME,
+  SECURE_OSID_COOKIE_NAME,
   filterToGeminiDomains,
 } from "./auth-constants.ts";
+import { hasRequiredOsid, secondaryBindingIsLive } from "./cookie-policy.ts";
 import { sleep } from "./timing.ts";
 import { spawnDetachedRefreshRunner } from "./refresh-runner.ts";
 import { makeRunnerLockObserver, type RunnerLockObserver } from "./refresh-runner-lock.ts";
@@ -255,6 +259,11 @@ export class CookieSession {
 
       const jar = await this.deps.driver.cookieListFromState(name);
       const payload = filterToGeminiDomains(jar);
+      // Single pre-save backstop (spec #38, ticket #44): the T3 validator
+      // already encodes the full post-Nov policy — tier-1 PSID/SID/OSID plus
+      // PSIDTS-unless-binding-live — so the gate above and this check share
+      // one rule set and there is deliberately no duplicate PSIDTS-specific
+      // rejection here. A throw leaves the pre-existing jar byte-for-byte.
       try {
         this.deps.validator.validate(payload);
       } catch (err) {
@@ -439,27 +448,79 @@ export class CookieSession {
     return null;
   }
 
-private async waitForGate(session: string, timeoutMs: number): Promise<void> {
+  // The capture gate over the shared policy (spec #38, ticket #44 — reverses
+  // fix-7's accepted risk per notebooklm-py #2534). Accept when the observed
+  // browser rows hold every tier-1 requirement:
+  //   - a gemini-routable __Secure-1PSID (unchanged),
+  //   - host-only OSID on gemini.google.com (__Secure-OSID does not
+  //     substitute — decision #48), via the policy module's hasRequiredOsid,
+  //   - __Secure-1PSIDTS routable OR a live secondary binding among the rows
+  //     (Google sign-in frequently does not mint a .google.com PSIDTS; a
+  //     healthy binding-only capture must not hang for the full budget and
+  //     then fail).
+  // The poll sees raw browser rows (domains/expiries included), so the
+  // policy's row-aware predicates apply to them directly. Requirement
+  // decisions route through cookie-policy.ts so the gate and the validator
+  // backstop cannot drift apart.
+  private captureSatisfied(cookies: Cookie[]): boolean {
+    const psidRoutable = cookies.some(
+      (c) => c.name === PSID_COOKIE_NAME && isRoutableTo(c, GEMINI_APP_URL),
+    );
+    if (!psidRoutable) {
+      return false;
+    }
+    if (!hasRequiredOsid(new Set(cookies.map((c) => c.name)), cookies)) {
+      return false;
+    }
+    const psidtsRoutable = cookies.some(
+      (c) => c.name === PSIDTS_COOKIE_NAME && isRoutableTo(c, GEMINI_APP_URL),
+    );
+    return psidtsRoutable || secondaryBindingIsLive(cookies);
+  }
+
+  // Names precisely which gate requirement the last observed rows fail, for
+  // the deadline guidance (ticket #44 item 3). Mirrors captureSatisfied
+  // clause by clause.
+  private missingCaptureRequirements(cookies: Cookie[]): string[] {
+    const missing: string[] = [];
+    if (!cookies.some((c) => c.name === PSID_COOKIE_NAME && isRoutableTo(c, GEMINI_APP_URL))) {
+      missing.push(`a gemini-routable ${PSID_COOKIE_NAME}`);
+    }
+    if (!hasRequiredOsid(new Set(cookies.map((c) => c.name)), cookies)) {
+      missing.push(
+        `${OSID_COOKIE_NAME} scoped to ${OSID_REQUIRED_DOMAIN} ` +
+          `(${SECURE_OSID_COOKIE_NAME} does not substitute)`,
+      );
+    }
+    const psidtsRoutable = cookies.some(
+      (c) => c.name === PSIDTS_COOKIE_NAME && isRoutableTo(c, GEMINI_APP_URL),
+    );
+    if (!psidtsRoutable && !secondaryBindingIsLive(cookies)) {
+      missing.push(`${PSIDTS_COOKIE_NAME} (required unless the secondary binding is live)`);
+    }
+    return missing;
+  }
+
+  private async waitForGate(session: string, timeoutMs: number): Promise<void> {
     const deadline = Date.now() + timeoutMs;
-    let sawBothNamed = false;
     const observedScopes = new Set<string>();
+    let sawAuthCookie = false;
+    let lastObserved: Cookie[] | null = null;
     for (;;) {
       try {
         const cookies = await this.deps.driver.cookieList(session);
-        const hasRoutablePair =
-          cookies.some((c) => c.name === PSID_COOKIE_NAME && isRoutableTo(c, GEMINI_APP_URL)) &&
-          cookies.some((c) => c.name === PSIDTS_COOKIE_NAME && isRoutableTo(c, GEMINI_APP_URL));
-        if (hasRoutablePair) {
+        lastObserved = cookies;
+        if (this.captureSatisfied(cookies)) {
           return;
         }
-        const hasPsid = cookies.some((c) => c.name === PSID_COOKIE_NAME);
-        const hasPsidts = cookies.some((c) => c.name === PSIDTS_COOKIE_NAME);
-        if (hasPsid && hasPsidts) {
-          sawBothNamed = true;
-          for (const c of cookies) {
-            if (c.name === PSID_COOKIE_NAME || c.name === PSIDTS_COOKIE_NAME) {
-              observedScopes.add(c.domain);
-            }
+        for (const c of cookies) {
+          if (
+            c.name === PSID_COOKIE_NAME ||
+            c.name === PSIDTS_COOKIE_NAME ||
+            c.name === OSID_COOKIE_NAME
+          ) {
+            sawAuthCookie = true;
+            observedScopes.add(c.domain);
           }
         }
       } catch (err) {
@@ -470,10 +531,13 @@ private async waitForGate(session: string, timeoutMs: number): Promise<void> {
         this.deps.logger.debug(`Gate poll failed: ${err}`);
       }
       if (Date.now() >= deadline) {
-        if (sawBothNamed) {
+        if (sawAuthCookie && lastObserved !== null) {
+          const missing = this.missingCaptureRequirements(lastObserved).join("; ");
           const scopes = [...observedScopes].join(", ") || "(none)";
           throw new LoginUnroutableError(
-            `Authentication timed out without a gemini-routable __Secure-1PSID/TS — observed scopes: [${scopes}]. Re-run 'gemiterm auth' and complete sign-in on the gemini.google.com page.`,
+            `Authentication timed out without a capturable session — missing: ${missing || "(unspecified)"}. ` +
+              `Observed scopes: [${scopes}]. Reload the ${GEMINI_APP_URL} page in the login browser, ` +
+              `or re-run 'gemiterm auth' and complete sign-in.`,
           );
         }
         throw new LoginTimeoutError(timeoutMs);
@@ -509,6 +573,16 @@ private async waitForGate(session: string, timeoutMs: number): Promise<void> {
     }
     const hasSid = cookies.some((c) => c.name === PSID_COOKIE_NAME);
     console.log(chalk.dim(`   Has ${PSID_COOKIE_NAME}: ${hasSid ? "✅" : "❌"}`));
+    // Post-Nov capture surface (spec #38, ticket #44): report the app-host
+    // requirement and the PSIDTS waiver state alongside the PSID line.
+    const osidOk = hasRequiredOsid(new Set(cookies.map((c) => c.name)), cookies);
+    const bindingLive = secondaryBindingIsLive(cookies);
+    console.log(
+      chalk.dim(
+        `   ${OSID_COOKIE_NAME} @ ${OSID_REQUIRED_DOMAIN}: ${osidOk ? "✅" : "❌"} · ` +
+          `secondary binding ${bindingLive ? "live" : "incomplete/expired"}`,
+      ),
+    );
   }
 }
 

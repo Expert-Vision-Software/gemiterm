@@ -358,6 +358,160 @@ describe("CookieSession.captureLogin", () => {
   });
 });
 
+describe("CookieSession.captureLogin gate policy (spec #38, ticket #44)", () => {
+  // The gate observes RAW browser rows every poll (domains/expiries included),
+  // so the shared policy's OSID-domain check and binding-liveness check apply
+  // to the poll rows directly. Matrix (spec #38 / ticket #44):
+  //   accept ⇔ PSID routable ∧ OSID@gemini.google.com ∧ (PSIDTS routable ∨ binding live)
+  const live = Math.floor(Date.now() / 1000) + 365 * 24 * 60 * 60;
+  const expired = Math.floor(Date.now() / 1000) - 60 * 60;
+
+  // The #2534 shape: Google sign-in frequently does NOT mint a .google.com
+  // (or any-scope) PSIDTS. PSID routable + OSID@gemini + live secondary
+  // binding, no PSIDTS row anywhere. Mirrors fixtures'
+  // bindingOnlyNoPsidtsJar (SID included: the backstop requires it).
+  const bindingOnlyRows = (): Cookie[] => [
+    cookie("__Secure-1PSID", "psid"),
+    cookie("SID", "sid"),
+    cookie("OSID", "osid", "gemini.google.com"),
+    cookie("APISID", "apisid"),
+    cookie("SAPISID", "sapisid"),
+    cookie("LSID", "lsid", "accounts.google.com"),
+  ];
+
+  test("routable PSID + OSID + routable PSIDTS accepts (today's happy path unchanged)", async () => {
+    const driver = makeDriver(GATE_JAR, GATE_JAR);
+    const deps = makeDeps({ driver });
+    const session = makeSession(deps);
+
+    const result = await session.captureLogin("p");
+
+    expect(deps.cookieStore.saveFullJar).toHaveBeenCalledTimes(1);
+    expect(result.cookies.length).toBe(GATE_JAR.length);
+    expect(result.expiresAt).not.toBeNull();
+  });
+
+  test("no PSIDTS anywhere + live binding rows accepts and persists (#2534 shape)", async () => {
+    // fix-7 required a gemini-routable PSIDTS pair, so this healthy capture
+    // hung for the whole budget and then failed. The binding (OSID here)
+    // waives PSIDTS per the shared policy.
+    const driver = makeDriver(bindingOnlyRows(), bindingOnlyRows());
+    const deps = makeDeps({ driver });
+    const session = makeSession(deps);
+
+    const result = await session.captureLogin("p");
+
+    expect(deps.cookieStore.saveFullJar).toHaveBeenCalledTimes(1);
+    const [, saved] = deps.cookieStore.saveFullJar.mock.calls[0] as [string, Cookie[]];
+    expect(saved.map((c) => c.name)).toContain("__Secure-1PSID");
+    expect(saved.map((c) => c.name)).toContain("OSID");
+    expect(saved.some((c) => c.name.includes("PSIDTS"))).toBe(false);
+    expect(result.cookies.length).toBe(saved.length);
+    expect(result.expiresAt).toBeNull();
+    expect(logs.join("\n")).toContain("Authentication successful");
+  });
+
+  test("expired PSIDTS rows still accept while the binding is live (waiver is on liveness)", async () => {
+    const rows = [
+      cookie("__Secure-1PSID", "psid"),
+      cookie("__Secure-1PSIDTS", "ts", ".google.com", expired),
+      cookie("SID", "sid"),
+      cookie("OSID", "osid", "gemini.google.com"),
+      cookie("APISID", "apisid"),
+      cookie("SAPISID", "sapisid"),
+      cookie("LSID", "lsid", "accounts.google.com"),
+    ];
+    const driver = makeDriver(rows, rows);
+    const deps = makeDeps({ driver });
+    const session = makeSession(deps);
+
+    await session.captureLogin("p");
+
+    expect(deps.cookieStore.saveFullJar).toHaveBeenCalledTimes(1);
+  });
+
+  test("no OSID anywhere never satisfies the gate: OSID-naming guidance, nothing persisted", async () => {
+    // PSID/PSIDTS both gemini-routable, binding rows present — but bare
+    // host-only OSID is tier-1 (2026-11-20) and its absence cannot be waived.
+    const rows = [
+      cookie("__Secure-1PSID", "psid"),
+      cookie("__Secure-1PSIDTS", "ts"),
+      cookie("SID", "sid"),
+      cookie("APISID", "apisid"),
+      cookie("SAPISID", "sapisid"),
+      cookie("LSID", "lsid", "accounts.google.com"),
+    ];
+    const driver = makeDriver(rows, rows);
+    const deps = makeDeps({ driver, pollIntervalMs: 1 });
+    const session = makeSession(deps);
+
+    const err = await session.captureLogin("p", { timeoutMs: 40 }).then(
+      () => null,
+      (e: unknown) => e,
+    );
+
+    expect(err).toBeInstanceOf(LoginUnroutableError);
+    const message = (err as Error).message;
+    expect(message).toContain("OSID");
+    expect(message).toContain("gemini.google.com");
+    expect(message).toContain("gemiterm auth");
+    expect(driver.cookieListFromState).not.toHaveBeenCalled();
+    expect(deps.cookieStore.saveFullJar).not.toHaveBeenCalled();
+    expect(driver.closeSession).toHaveBeenCalledWith("p");
+  });
+
+  test("__Secure-OSID alone does not satisfy the OSID requirement (D2/#48)", async () => {
+    const rows = [cookie("__Secure-OSID", "so", "gemini.google.com")];
+    const driver = makeDriver(rows, rows);
+    const deps = makeDeps({ driver, pollIntervalMs: 1 });
+    const session = makeSession(deps);
+
+    await expect(session.captureLogin("p", { timeoutMs: 40 })).rejects.toBeInstanceOf(LoginTimeoutError);
+
+    expect(deps.cookieStore.saveFullJar).not.toHaveBeenCalled();
+  });
+
+  test("expired binding rows + no PSIDTS never satisfy the gate: PSIDTS-naming guidance", async () => {
+    // The PSIDTS waiver requires LIVE binding rows; expired ones do not count
+    // (policy row: PSIDTS required when binding incomplete or expired).
+    // Identity rows stay live so binding expiry is the only failure cause
+    // (mirrors fixtures' expiredBindingJar).
+    const rows = [
+      cookie("__Secure-1PSID", "psid"),
+      cookie("SID", "sid"),
+      cookie("OSID", "osid", "gemini.google.com", expired),
+      cookie("APISID", "apisid", ".google.com", expired),
+      cookie("SAPISID", "sapisid", ".google.com", expired),
+      cookie("LSID", "lsid", "accounts.google.com", expired),
+    ];
+    const driver = makeDriver(rows, rows);
+    const deps = makeDeps({ driver, pollIntervalMs: 1 });
+    const session = makeSession(deps);
+
+    const err = await session.captureLogin("p", { timeoutMs: 40 }).then(
+      () => null,
+      (e: unknown) => e,
+    );
+
+    expect(err).toBeInstanceOf(LoginUnroutableError);
+    const message = (err as Error).message;
+    expect(message).toContain("__Secure-1PSIDTS");
+    expect(message).toContain("binding");
+    expect(deps.cookieStore.saveFullJar).not.toHaveBeenCalled();
+  });
+
+  test("anonymous-only polls keep the typed LoginTimeoutError path", async () => {
+    const rows = [cookie("CONSENT", "yes")];
+    const driver = makeDriver(rows, rows);
+    const deps = makeDeps({ driver, pollIntervalMs: 1 });
+    const session = makeSession(deps);
+
+    await expect(session.captureLogin("p", { timeoutMs: 40 })).rejects.toBeInstanceOf(LoginTimeoutError);
+
+    expect(deps.cookieStore.saveFullJar).not.toHaveBeenCalled();
+  });
+});
+
 describe("CookieSession delegation", () => {
   test("probe delegates to the classifier", async () => {
     const deps = makeDeps({ classifier: { classify: mock(async () => "phantom" as const) } });
