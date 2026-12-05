@@ -46,6 +46,15 @@ export class ConversationPendingError extends GemitermError {
   }
 }
 
+export class RotationRequestError extends GemitermError {
+  readonly cause?: unknown;
+  constructor(message: string, cause?: unknown) {
+    super(message);
+    this.name = "RotationRequestError";
+    this.cause = cause;
+  }
+}
+
 export class LockUnavailableError extends GemitermError {
   constructor(lockPath: string, waitedMs: number) {
     super(`Could not acquire profile lock '${lockPath}' after waiting ${waitedMs}ms.`);

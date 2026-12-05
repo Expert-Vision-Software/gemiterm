@@ -1,5 +1,12 @@
 export const GEMINI_APP_URL = "https://gemini.google.com/app";
 
+// The browser UA every gemiterm HTTP probe sends (init GET, RotateCookies).
+// One constant so the probe surfaces cannot drift apart: session-classifier.ts
+// and rotation-client.ts both import it. Live-validated 2026-12-05: Google
+// accepts this Chrome-family UA on accounts.google.com/RotateCookies.
+export const BROWSER_USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
 export const PSID_COOKIE_NAME = "__Secure-1PSID";
 export const PSIDTS_COOKIE_NAME = "__Secure-1PSIDTS";
 export const SID_COOKIE_NAME = "SID";
@@ -15,6 +22,7 @@ export const SID_COOKIE_NAME = "SID";
 // src/auth/cookie-policy.ts, not in COMPANION_COOKIE_NAMES.
 export const OSID_COOKIE_NAME = "OSID";
 export const OSID_REQUIRED_DOMAIN = "gemini.google.com";
+export const SECURE_OSID_COOKIE_NAME = "__Secure-OSID";
 export const SECONDARY_BINDING_TRIPLE_NAMES = ["APISID", "SAPISID", "LSID"] as const;
 export const SECONDARY_BINDING_PAIR_NAMES = ["APISID", "SAPISID"] as const;
 

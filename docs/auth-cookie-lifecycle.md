@@ -392,6 +392,10 @@ Fires once per CLI invocation, best-effort, before the first RPC. Wire in
   killed by exactly this conflation).
 - **60 s throttle keyed on actual POST time** (in-memory per-process, like the
   ledger's `a780788` fix — not disk mtime, which unrelated writes refresh).
+  **[IMPLEMENTED 2026-12-05 (T4, ticket #42): keyed on the jar mtime instead**
+  **— the keepalive/refresh cadence writes the jar, so a fresh mtime already**
+  **means "a rotation just happened"; whether wired callers need the stricter**
+  **POST-time key is left to T7/D1.]**
 - **In-flight dedup** so concurrent callers share one POST.
 - `GEMITERM_SKIP_ROTATE_COOKIES=1` opt-out.
 - Cross-process lock added when L2 lands.
@@ -510,27 +514,52 @@ lifecycle, autostart permissions) for a single-process CLI.
 
 ### 5.1 The endpoint
 
-Wire byte-matched from notebooklm's `_auth/mint_service.py` (itself derived
-from HanaokaYuzu/Gemini-API):
+Wire live-validated 2026-12-05 on profile `evs-diegohb` (research notes §3),
+superseding the byte-match from notebooklm's `_auth/mint_service.py` (itself
+derived from HanaokaYuzu/Gemini-API) where they differ:
 
 ```
 POST https://accounts.google.com/RotateCookies
 Content-Type: application/json
 Origin: https://accounts.google.com
+User-Agent: <the shared BROWSER_USER_AGENT Chrome-family string (src/auth/auth-constants.ts), same as session-classifier.ts sends>
 
-[000,"-0000000000000000000"]
+[0,"-0000000000000000000"]
 ```
 
-- **Headers: ONLY those two.** No `User-Agent`, no `Referer` — the HTTP
-  client's default UA goes out (notebooklm sends httpx-default; our harness
-  replicated the SDK's `axios/1.19.0`). Unknown whether Google requires any
-  specific UA.
-- The body is a JSPB sentinel: `000` is `0` with leading zeros (valid in
-  Google's JSPB parser, invalid in strict JSON); `"-0000000000000000000"`
-  means "no prior `__Secure-1PSIDTS` — mint fresh from persistent identity
-  alone."
-- `follow_redirects: true`, and **collect `Set-Cookie` from EVERY redirect
-  hop** (httpx jar semantics). A single-response read misses hops.
+- **Body: `[0,…]`, plain zero.** The reference repo's `[000,"-0000000000000000000"]`
+  sentinel is invalid strict JSON (leading zero) and is now rejected with
+  **HTTP 400** (moodRobotics/notebooklm-mcp-server#1, confirmed in
+  production). `"-0000000000000000000"` still means "no prior
+  `__Secure-1PSIDTS` — mint fresh from persistent identity alone."
+- **Headers: those three.** `Content-Type` + `Origin` (original wire) plus a
+  browser UA — live-validated 2026-12-05 with the classifier's Chrome-family
+  UA string; a shared constant (`BROWSER_USER_AGENT`) keeps every probe
+  surface on one UA.
+- **Request-jar composition (2026-11-20 rule):** build the outbound Cookie
+  header from the stored jar's rows that route to
+  `accounts.google.com` (`.google.com` + `accounts.google.com` families:
+  `SID`, `HSID`, `SSID`, `APISID`, `SAPISID`, `SIDCC`, `LSID`,
+  `__Secure-1PSID`, `__Secure-1PSIDTS`, …) and **strip `OSID` and
+  `__Secure-OSID`** — host-scoped to `gemini.google.com`, they poison the
+  call (moodRobotics #1). This is request composition for THIS POST only,
+  never a jar filter: the stored jar keeps every name (§7's domain-only
+  rule; name filtering of stored jars stays banned). Implemented in
+  `src/auth/rotation-client.ts` (ticket #42), pinned by
+  `tests/auth-regression/invariant-rotation-client.test.ts`.
+- 15 s timeout, redirects followed (`fetch` follows hops automatically; the
+  validated mints land on the terminal 200's `Set-Cookie` headers).
+- **Response classification (L1 contract, ticket #42):** HTTP 2xx + a minted
+  gemini-routable unexpired `__Secure-1PSIDTS` ⇒ success, merge the minted
+  PSIDTS+SIDCC-family rows back via CAS (§7 — a rotation supersedes the old
+  PSIDTS server-side, so it must be persisted or the jar goes stale under
+  its own rotation). 2xx **without** a routable mint ⇒ *withheld* — no heal,
+  non-fatal, and never a validity signal (Appendix A3). **HTTP 401 ⇒
+  *definitive*** (DBSC-challenged session — stop retrying L1, fall through
+  to L3; the ledger's 2026-08-09 entry documents the killed-session cost of
+  reading this as API death). HTTP 400 ⇒ withheld-equivalent no-heal plus a
+  distinct wire-drift log. Network error/timeout ⇒ typed best-effort
+  failure, never thrown at callers.
 
 ### 5.2 The successful response
 
@@ -936,6 +965,56 @@ do not re-litigate them.
     .test.ts, tests/infrastructure/storage.test.ts,
     tests/services/gemini-client-wrapper.test.ts,
     tests/auth-regression/invariant-capture-integrity.test.ts.
+  - T4 slice (ticket #42) — L1 HTTP RotateCookies rung implemented:
+    - New `src/auth/rotation-client.ts` (`RotationClient.rotate(profile)`):
+      best-effort POST to `https://accounts.google.com/RotateCookies`, body
+      exactly `[0,"-0000000000000000000"]` (valid JSON — the reference
+      `[000,…]` sentinel is now HTTP 400 invalid JSON),
+      `Content-Type`+`Origin`+browser UA headers, 15 s timeout
+      (`AbortSignal`), redirects followed, `fetch` injectable (no network in
+      CI).
+    - Request-jar composition strips `OSID`/`__Secure-OSID` from the OUTBOUND
+      header only (host-scoped to gemini, moodRobotics#1) — the STORED jar
+      keeps every row; composition-not-filter is the module's headline
+      docstring and a pinned invariant.
+    - Guards before firing: `rotateEligible` on the allowed-domain row names
+      (no POST when ineligible), 60 s mtime-keyed floor (a jar written < 60 s
+      ago skips — supersedes §4.1's planned POST-time key, noted there; the
+      keepalive/refresh cadence makes fresh-mtime the common case), and a
+      per-profile in-process claim (module-level set keyed on the canonical
+      profile path) so concurrent callers share one POST; cross-process
+      coordination stays with the refresh-runner lock.
+    - Result taxonomy (never a liveness verdict — anti-pattern 3, stated in
+      the module docstring): 2xx + minted gemini-routable unexpired
+      `__Secure-1PSIDTS` ⇒ `{rotated:true, minted:[…]}` (the
+      PSIDTS+3PSIDTS+SIDCC+1PSIDCC+3PSIDCC rows from Set-Cookie); 2xx
+      without one ⇒ `{rotated:false, withheld:true}` (no heal, persists
+      nothing); 401 ⇒ `{rotated:false, definitive:true}` (DBSC-challenged;
+      callers must not retry L1, they fall through to L3); 400 ⇒
+      `{rotated:false}` with a distinct wire-drift warn; network
+      error/timeout ⇒ `{rotated:false, error:RotationRequestError}` (new
+      typed error in `src/core/errors.ts`), swallowed — no throw to callers.
+    - Persistence: minted rows merged via `CookieStore` CAS on identity
+      `(name, domain, path)` with the full merged jar as the target list
+      (partial target lists would tombstone sibling rows); only rows whose
+      value actually changed are written, and a no-change mint performs no
+      write at all.
+    - `BROWSER_USER_AGENT` hoisted to `src/auth/auth-constants.ts` and now
+      shared by `session-classifier.ts` and the rotation client (one probe
+      UA, no drift); `SECURE_OSID_COOKIE_NAME` added alongside the existing
+      OSID constants.
+    - Lifecycle doc §5.1 updated to the live-validated wire (`[0,…]` body,
+      browser UA, OSID-strip composition rule, 401=DBSC-definitive and the
+      full response taxonomy) and §4.1's throttle bullet annotated with the
+      implemented mtime key; the full doc pass stays with T8.
+    - No callers wired (recovery/keepalive/runner consume this in T5/T7);
+      `browser-refresher.ts` and `playwright-cli-driver.ts` untouched.
+    - Invariant coverage: tests/auth-regression/invariant-rotation-client.test.ts
+      (eligibility-no-network, withheld-persists-nothing, definitive-401
+      shape, strip-is-request-only with the stored jar intact, CAS sibling
+      safety) + tests/auth/rotation-client.test.ts (wire contract, OSID
+      strip, mint parsing, withheld/401/400/network classification, guards,
+      CAS merge).
 
 - **2026-08-15** — initial version. Embeds the 2026-08-15 ablation study
   (validated): PSIDTS as sole individually-required cookie, PSIDTS

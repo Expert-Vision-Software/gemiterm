@@ -1,10 +1,7 @@
 import type { Cookie, SessionState } from "../core/types.ts";
 import { CookieStore } from "./cookie-store.ts";
 import { routableCookieRows } from "./cookie-validation.ts";
-import { GEMINI_APP_URL, hasAnyExtractedInitToken } from "./auth-constants.ts";
-
-const USER_AGENT =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+import { BROWSER_USER_AGENT, GEMINI_APP_URL, hasAnyExtractedInitToken } from "./auth-constants.ts";
 
 export type { SessionState };
 
@@ -23,7 +20,7 @@ async function defaultFetchInitHtml(cookieHeader: string): Promise<string> {
   const res = await fetch(GEMINI_APP_URL, {
     headers: {
       Cookie: cookieHeader,
-      "User-Agent": USER_AGENT,
+      "User-Agent": BROWSER_USER_AGENT,
       "Accept-Language": "en-US,en;q=0.9",
     },
     redirect: "follow",
