@@ -13,12 +13,15 @@
 //   5. Persistence goes through CookieStore CAS and never clobbers a sibling
 //      writer's fresher rows (same-identity sibling wins; different-identity
 //      siblings survive).
+//   6. HTTP 400 (wire drift) is deliberately NOT browser-fallback-worthy —
+//      the L3 trigger set excludes it (review ruling 2026-12-05, spec #38
+//      finding (b)①).
 import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import { join } from "node:path";
 import { readFileSync, writeFileSync, mkdirSync, utimesSync } from "node:fs";
 import type { Cookie } from "../../src/core/types.ts";
 import { CookieStore } from "../../src/auth/cookie-store.ts";
-import { RotationClient } from "../../src/auth/rotation-client.ts";
+import { RotationClient, browserFallbackWorthy } from "../../src/auth/rotation-client.ts";
 import { deadJar, postNovFullJar } from "./fixtures.ts";
 import { TEST_DIR, setupIsolation, teardownIsolation } from "./harness.ts";
 
@@ -110,6 +113,28 @@ describe("auth-regression: rotation-client L1 rung", () => {
     expect(result.error).toBeUndefined();
     expect(result.minted).toBeUndefined();
     expect(readFileSync(jarPath("p"), "utf-8")).toBe(before);
+  });
+
+  // Review ruling 2026-12-05 (spec #38 finding (b)①), pinned next to the
+  // withheld/definitive shape pins above: the 400 branch resolves to a
+  // FLAG-LESS {rotated:false} (wire drift — the endpoint rejected this
+  // client's payload contract), and browserFallbackWorthy must therefore
+  // exclude it from the L3 trigger set. The browser rung cannot repair a
+  // wire-contract change, and live sessions are protected by recovery's
+  // classifier verdict rung. `withheld` (2xx, no mint) stays fallback-worthy:
+  // the jar is contract-valid and the validated L3 resurrect path may still
+  // apply. If a future change makes 400s open browsers, this pin must be
+  // re-litigated against docs/auth-cookie-lifecycle.md §5.1 first.
+  test("HTTP 400 (flag-less no-heal) is deliberately NOT browser-fallback-worthy", () => {
+    expect(browserFallbackWorthy({ rotated: false })).toBe(false);
+    // Contrast: the shared failure set still triggers the browser rung.
+    expect(browserFallbackWorthy({ rotated: false, withheld: true })).toBe(true);
+    expect(browserFallbackWorthy({ rotated: false, definitive: true })).toBe(true);
+    expect(browserFallbackWorthy({ rotated: false, ineligible: true })).toBe(true);
+    expect(browserFallbackWorthy({ rotated: false, error: new Error("x") as never })).toBe(true);
+    // Guard shapes stay excluded.
+    expect(browserFallbackWorthy({ rotated: false, rateLimited: true })).toBe(false);
+    expect(browserFallbackWorthy({ rotated: false, inFlight: true })).toBe(false);
   });
 
   test("OSID strip is request composition only: POST header lacks OSID rows, STORED jar keeps them", async () => {
