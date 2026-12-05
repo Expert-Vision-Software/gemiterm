@@ -1,3 +1,16 @@
+## [3.2.0] - 2026-12-05
+
+### Fixed
+
+- **Auth: adapt to Google's 2026-11 authentication changes** (#38, #49): Google stopped rotating `__Secure-1PSIDTS` on page loads (the browser does it out-of-band via DBSC) and now requires the host-only `OSID` cookie scoped to `gemini.google.com` on every RPC (2026-11-20 change). `gemiterm list` and the other auth flows timed out on healthy sessions and wrongly reported "signed out server-side". The fix, live-validated against a real session before implementation:
+  - New single-authority policy module (`src/auth/cookie-policy.ts`): tier-1 = `SID` + `__Secure-1PSID` + `OSID`@`gemini.google.com`; `__Secure-1PSIDTS` is required only while the secondary binding (`OSID`, or `APISID`+`SAPISID`+`LSID`) is incomplete or expired. Applied at the validator, capture gate, `status`, and recovery alike. `__Secure-OSID` does not substitute for `OSID`.
+  - **L1 HTTP RotateCookies rung** (`rotation-client.ts`): mints a fresh PSIDTS server-side with the corrected wire contract (`[0,"-0000000000000000000"]` body — the old `[000,…]` sentinel now 400s — and host-scoped `OSID`/`__Secure-OSID` stripped from the request composition). L1-first at every rotation trigger site; the browser engine is now the fallback.
+  - **SDK wire surface sends the full gemini-routable cookie header** (not just PSID+PSIDTS), fixing a hidden second break that 302'd at RPC time even with a perfect jar.
+  - **Recovery is classifier-gated**: only a confirming `dead` liveness verdict can produce the fatal "signed out server-side" error; `live`/`phantom` sessions succeed recovery. Login accepts binding-only captures; `status` is binding-aware.
+  - Docs: `docs/auth-cookie-lifecycle.md` §2.1/§3.3/§4/§5/§8 rewritten around the policy module; OpenSpec delta `adapt-auth-2026-11`; auth-regression invariants updated with every auth-sensitive change (suite grew 1093 → 1309 tests, all additive).
+
+---
+
 ## [3.1.1] - 2026-09-18
 
 ### Changed
