@@ -9,7 +9,7 @@ beforeAll(async () => {
   console.log("[DEBUG] Gemini.prototype.init:", typeof (realGeminiReverse.Gemini.prototype as any).init);
 });
 
-describe("gemini-web-sdk surface contract (2.2.0)", () => {
+describe("gemini-web-sdk surface contract (3.0.0)", () => {
   describe("named exports exist and are the right kind", () => {
     test("Gemini is a constructible function", () => {
       expect(realGeminiReverse.Gemini).toBeDefined();
@@ -92,6 +92,25 @@ describe("gemini-web-sdk surface contract (2.2.0)", () => {
       const instance = new (realGeminiReverse.Gemini as any)({ secure_1psid: "dummy" });
       expect((instance as any).cookies).toBeDefined();
       expect((instance as any).cookies["__Secure-1PSID"]).toBe("dummy");
+    });
+
+    test("typed cookies option carries the full map, including host-only OSID", () => {
+      const cookies = {
+        "__Secure-1PSID": "psid",
+        "__Secure-1PSIDTS": "psidts",
+        SID: "sid",
+        OSID: "osid",
+      };
+      const instance = new (realGeminiReverse.Gemini as any)({ cookies });
+      expect((instance as any).cookies).toEqual(cookies);
+    });
+
+    test("cookies option entries take precedence over secure_1psid", () => {
+      const instance = new (realGeminiReverse.Gemini as any)({
+        secure_1psid: "fallback",
+        cookies: { "__Secure-1PSID": "explicit" },
+      });
+      expect((instance as any).cookies["__Secure-1PSID"]).toBe("explicit");
     });
   });
 });
