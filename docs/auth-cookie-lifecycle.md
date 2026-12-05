@@ -1234,6 +1234,59 @@ do not re-litigate them.
       re-arm on every success path),
       tests/auth-regression/invariant-capture-integrity.test.ts (L3
       on-disk propagation now behind an L1 no-mint gate).
+  - T6 slice (ticket #44) — login capture gate aligned to the post-Nov
+    policy; **reverses fix-7's accepted risk**. Rationale (notebooklm-py
+    #2534 + live ablation 2026-12-05): Google sign-in frequently does NOT
+    mint a `.google.com` PSIDTS, and host-only `OSID` on
+    `gemini.google.com` is the app-host requirement since 2026-11-20 — under
+    fix-7 the gate demanded a gemini-routable PSID/PSIDTS pair, so a healthy
+    binding-only capture hung for the whole budget and then failed with
+    `LoginUnroutableError`.
+    - `CookieSession.waitForGate` (`src/auth/cookie-session.ts`) now accepts
+      the capture iff the observed browser rows hold ALL of: a
+      gemini-routable `__Secure-1PSID` (unchanged); host-only `OSID` @
+      `gemini.google.com` via the policy module's `hasRequiredOsid` (now
+      exported; `__Secure-OSID` does not substitute — decision #48);
+      `__Secure-1PSIDTS` routable OR `secondaryBindingIsLive` over the
+      observed rows. The gate polls raw browser rows (domains/expiries
+      included), so the row-aware policy predicates apply to them directly.
+    - Pre-save backstop is now exactly `validator.validate(payload)` + jar
+      preservation on throw: the duplicate PSIDTS-specific rejection WAS the
+      old gate's routable-pair requirement and is gone with the rewrite —
+      gate and backstop share the one T3 rule set (no-drift).
+    - `LoginUnroutableError` guidance computes the missing requirements from
+      the last observed rows and names them precisely (`__Secure-1PSID` /
+      `OSID` @ `gemini.google.com` with the `__Secure-OSID` non-substitution /
+      `__Secure-1PSIDTS` required-unless-binding-live) plus the remedy
+      (reload the gemini.google.com/app page or re-run `gemiterm auth`). The
+      typed default message in `src/core/errors.ts` states the same
+      contract. The saw-evidence trigger widened from "PSID and PSIDTS both
+      named" to "any of PSID/PSIDTS/OSID named", so OSID-less and
+      binding-expired shapes get the actionable error instead of the
+      misleading "No auth cookies detected" `LoginTimeoutError`;
+      `LoginTimeoutError` itself (no gate cookie name ever observed)
+      unchanged.
+    - `confirm()` adds one dim line — `OSID @ gemini.google.com: ✅/❌ ·
+      secondary binding live/incomplete/expired`; output otherwise stable.
+    - Not touched (owned elsewhere): `recover()`/`recovery.ts` (T5),
+      `waitForRotation`, arming/staleness, driver argv.
+    - Fixture note: the T2 `bindingOnlyNoPsidtsJar` shape fits the observed
+      capture rows directly (every domain passes the domain-only filter,
+      far-future expiries), so no capture-specific fixture variant was
+      needed; the invariant drives gate → backstop → `saveFullJar` on it.
+    - Invariant coverage: tests/auth-regression/
+      invariant-capture-integrity.test.ts (new `capture gate policy
+      alignment` block: binding-only capture satisfies gate, backstop, and
+      persists the PSIDTS-less jar; OSID-less rows never satisfy the gate —
+      OSID-naming guidance, byte-preserved jar, state-save never read;
+      `__Secure-OSID` substitution never satisfies; expired binding rows
+      without PSIDTS never satisfy; the trimmed 4-cookie artifact re-pins
+      from backstop-rejected to GATE-rejected) + tests/auth/
+      cookie-session.test.ts (gate matrix: happy path unchanged, #2534 shape
+      accepts and persists, expired-PSIDTS-with-live-binding accepts, no-OSID
+      guidance, `__Secure-OSID`-only timeout, expired-binding guidance,
+      anonymous-only unchanged) + the T1/T3/T4 invariant files re-run
+      unchanged.
   - T7 slice (ticket #45, decision D1) — rotation engine demoted to the
     fallback rung at every trigger site; routine staleness never opens a
     browser:
@@ -1303,59 +1356,6 @@ do not re-litigate them.
       cookie-session.test.ts (refresh L1-first + cooldown semantics).
       `invariant-bunx-only-invocation.test.ts` and
       `invariant-cross-os-profile-guard.test.ts` pass UNCHANGED.
-  - T6 slice (ticket #44) — login capture gate aligned to the post-Nov
-    policy; **reverses fix-7's accepted risk**. Rationale (notebooklm-py
-    #2534 + live ablation 2026-12-05): Google sign-in frequently does NOT
-    mint a `.google.com` PSIDTS, and host-only `OSID` on
-    `gemini.google.com` is the app-host requirement since 2026-11-20 — under
-    fix-7 the gate demanded a gemini-routable PSID/PSIDTS pair, so a healthy
-    binding-only capture hung for the whole budget and then failed with
-    `LoginUnroutableError`.
-    - `CookieSession.waitForGate` (`src/auth/cookie-session.ts`) now accepts
-      the capture iff the observed browser rows hold ALL of: a
-      gemini-routable `__Secure-1PSID` (unchanged); host-only `OSID` @
-      `gemini.google.com` via the policy module's `hasRequiredOsid` (now
-      exported; `__Secure-OSID` does not substitute — decision #48);
-      `__Secure-1PSIDTS` routable OR `secondaryBindingIsLive` over the
-      observed rows. The gate polls raw browser rows (domains/expiries
-      included), so the row-aware policy predicates apply to them directly.
-    - Pre-save backstop is now exactly `validator.validate(payload)` + jar
-      preservation on throw: the duplicate PSIDTS-specific rejection WAS the
-      old gate's routable-pair requirement and is gone with the rewrite —
-      gate and backstop share the one T3 rule set (no-drift).
-    - `LoginUnroutableError` guidance computes the missing requirements from
-      the last observed rows and names them precisely (`__Secure-1PSID` /
-      `OSID` @ `gemini.google.com` with the `__Secure-OSID` non-substitution /
-      `__Secure-1PSIDTS` required-unless-binding-live) plus the remedy
-      (reload the gemini.google.com/app page or re-run `gemiterm auth`). The
-      typed default message in `src/core/errors.ts` states the same
-      contract. The saw-evidence trigger widened from "PSID and PSIDTS both
-      named" to "any of PSID/PSIDTS/OSID named", so OSID-less and
-      binding-expired shapes get the actionable error instead of the
-      misleading "No auth cookies detected" `LoginTimeoutError`;
-      `LoginTimeoutError` itself (no gate cookie name ever observed)
-      unchanged.
-    - `confirm()` adds one dim line — `OSID @ gemini.google.com: ✅/❌ ·
-      secondary binding live/incomplete/expired`; output otherwise stable.
-    - Not touched (owned elsewhere): `recover()`/`recovery.ts` (T5),
-      `waitForRotation`, arming/staleness, driver argv.
-    - Fixture note: the T2 `bindingOnlyNoPsidtsJar` shape fits the observed
-      capture rows directly (every domain passes the domain-only filter,
-      far-future expiries), so no capture-specific fixture variant was
-      needed; the invariant drives gate → backstop → `saveFullJar` on it.
-    - Invariant coverage: tests/auth-regression/
-      invariant-capture-integrity.test.ts (new `capture gate policy
-      alignment` block: binding-only capture satisfies gate, backstop, and
-      persists the PSIDTS-less jar; OSID-less rows never satisfy the gate —
-      OSID-naming guidance, byte-preserved jar, state-save never read;
-      `__Secure-OSID` substitution never satisfies; expired binding rows
-      without PSIDTS never satisfy; the trimmed 4-cookie artifact re-pins
-      from backstop-rejected to GATE-rejected) + tests/auth/
-      cookie-session.test.ts (gate matrix: happy path unchanged, #2534 shape
-      accepts and persists, expired-PSIDTS-with-live-binding accepts, no-OSID
-      guidance, `__Secure-OSID`-only timeout, expired-binding guidance,
-      anonymous-only unchanged) + the T1/T3/T4 invariant files re-run
-      unchanged.
   - T8 slice (ticket #46) — lifecycle-doc consistency pass + OpenSpec delta;
     no code changes. Goal: the canonical doc matches the post-Nov reality
     without contradicting the 2026-08-15 empirical record (authority order:
@@ -1414,6 +1414,81 @@ do not re-litigate them.
     - Invariant coverage: tests/auth-regression/
       invariant-post-nov-fixtures.test.ts (doc-pointer block); all
       T1–T7 invariant files re-run unchanged.
+  - Review-fixes sub-entry (post-implementation three-axis code review of
+    `841a3ed...HEAD`, 2026-12-05; branch `review/fixes`):
+    - Finding (a)① — BEHAVIOR FIX: the status `isActive` expiry gate
+      (`src/infrastructure/storage.ts`) is now policy-aware like its
+      `validateCookies` half. It weighs only rows whose freshness the policy
+      requires — tier-1 `__Secure-1PSID`/`SID` ALWAYS, `__Secure-1PSIDTS`
+      ONLY while `secondaryBindingIsLive(rows)` is false (a waived PSIDTS's
+      expiry is irrelevant) — and requires EVERY freshness-required row
+      unexpired (earliest-expiry semantics: one expired required row vetoes
+      even when a fresher sibling would mask it in the old max-over-rows).
+      Consequences: an expired-PSIDTS jar under a live binding is no longer
+      deactivated behind the validator's back; an expired PSIDTS with a dead
+      binding (e.g. an expired OSID anchor — `validateCookies` passes it,
+      being presence-only) is now vetoed by the gate itself;
+      session-scoped rows (`expires <= 0`/absent) keep the
+      null-means-active semantics; `getCookieExpiryTimestamp` (the status
+      DISPLAY date) untouched. Disclosed re-pin: a jar whose PSID/SID
+      expired while a fresh PSIDTS masked the old max now reports inactive
+      (policy-correct — tier-1 identity freshness is always required).
+      Tests: tests/infrastructure/storage.test.ts ("status expiry is
+      policy-aware" block: waived-but-expired-PSIDTS ⇒ active;
+      expired-PSIDTS-with-dead-binding ⇒ inactive; expired-PSID-under-live-
+      binding ⇒ inactive).
+    - Standards — L1 ladder head consolidated: new `attemptL1`
+      (`src/auth/rotation-client.ts`) owns try-rotate → degrade a
+      contract-violating throw to a typed `RotationRequestError` result →
+      mint/guard/failure-set browser fall-through decision (routing through
+      `browserFallbackWorthy`). The four near-verbatim copies in
+      `CookieSession.refresh`, `RecoveryRung.recover`, `runRefresh`, and
+      `SessionKeepalive.tick` collapse onto it; each site keeps its own
+      post-ladder logic (cooldown records, baseline updates, re-arm,
+      recovery's classifier follow-through). Recovery's delegating
+      `browserWorthy` middle man and its local `RotationClientFailure` type
+      are deleted. No behavior change: per-site log wording and the degrade
+      messages stay byte-identical (labels "Manual refresh"/"Keepalive"/
+      "Recovery"/"Refresh runner"); the demotion/single-flight/
+      await-rotation/keepalive-baseline invariants and the refresh-runner,
+      keepalive, recovery, cookie-session suites pass UNCHANGED — they drive
+      public seams only, so no assertion moved.
+    - Standards — capture-gate mirror merged: `captureSatisfied` +
+      `missingCaptureRequirements` (`src/auth/cookie-session.ts`) became ONE
+      `captureGate(cookies) -> {ok, missing}`; `ok` drives the accept
+      decision, `missing` feeds the deadline guidance (labels
+      byte-identical). `invariant-capture-integrity` and
+      tests/auth/cookie-session.test.ts pass unchanged.
+    - Finding (b)① — HTTP-400 semantics documented + pinned: the 400
+      branch resolves to a flag-less `{rotated:false}` (wire drift — the
+      endpoint rejected this client's payload contract), and
+      `browserFallbackWorthy` deliberately excludes it from the L3 trigger
+      set: a browser page load cannot repair a contract change, and live
+      sessions are protected by recovery's classifier verdict rung;
+      2xx-`withheld` IS fallback-worthy (the validated resurrect path may
+      still apply). `browserFallbackWorthy`'s docstring states the ruling;
+      tests/auth-regression/invariant-rotation-client.test.ts pins it
+      ("HTTP 400 … deliberately NOT browser-fallback-worthy": flag-less ⇒
+      false, withheld/definitive/ineligible/error ⇒ true,
+      rateLimited/inFlight guards ⇒ false).
+    - DEFERRED (Standards smell, disclosed): discriminated-union
+      `RotationResult`. Rationale: a high-churn type change across 4 call
+      sites plus the auth test suite, in the highest-regression-risk area;
+      the result contract is already pinned by tests + docstring. Revisit
+      only when a next auth change touches `RotationResult` anyway.
+    - AGENTS.md: new "Carve-outs (review rulings 2026-12-05, spec #38)"
+      block in the auth hard rules: cookie-name selection is sanctioned for
+      the RotateCookies OUTBOUND request composition / merge-selection only
+      (this doc §5.1; stored jars remain never name-filtered), and the
+      `src/infrastructure/storage.ts` → `src/auth/cookie-policy.ts`
+      layering import is ruled deliberate (single-authority; the policy
+      module must stay free of io/network imports for it to hold).
+    - Invariant coverage: tests/auth-regression/
+      invariant-rotation-client.test.ts (new 400 non-fallback pin);
+      invariant-rotation-demotion, invariant-rotation-single-flight,
+      invariant-await-rotation, invariant-keepalive-baseline,
+      invariant-capture-integrity re-run unchanged; full suite
+      1309 tests — 1307 pass / 2 skip / 0 fail (base 1305: 1303/2/0).
 
 - **2026-08-15** — initial version. Embeds the 2026-08-15 ablation study
   (validated): PSIDTS as sole individually-required cookie, PSIDTS
