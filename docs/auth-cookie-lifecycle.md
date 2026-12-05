@@ -59,7 +59,7 @@ works fine when fresh. The ablation also proved, on this account:
    rotation (L1) is a cheap, harmless supplement.
 
 The recovery ladder runs cheapest-to-heaviest — L1 HTTP `RotateCookies` POST
-**[PLANNED]**, L2 background keepalive **[PLANNED]**, L3 browser-backed refresh
+**[CURRENT — recovery's first rung]**, L2 background keepalive **[PLANNED]**, L3 browser-backed refresh
 **[VALIDATED, primary]**, L4 master-token re-mint **[FUTURE]**, L5
 `GEMITERM_REFRESH_CMD` external hook **[PLANNED]**, L6 manual `gemiterm login`
 **[CURRENT]**, L7 OS-scheduled refresh **[PLANNED]** (detail in
@@ -371,7 +371,7 @@ Escalation, cheapest first. Each layer is a fallback for the one below it.
 
 | Rung | Mechanism | Browser? | Status | Revives a decayed session? |
 |---|---|:-:|---|---|
-| **L1** | Per-invocation HTTP `RotateCookies` POST | No | **[PLANNED]** | No — PSIDTS withheld on our account (§5.3) |
+| **L1** | Per-invocation HTTP `RotateCookies` POST | No | **[CURRENT — recovery's first rung (T5, ticket #43)]** | No — PSIDTS withheld on our account (§5.3) |
 | **L2** | Background keepalive | No | **[PLANNED]** | No — same engine as L1 |
 | **L3** | Browser-backed refresh from persistent profile | Yes (headless page load) | **[VALIDATED] — primary engine** | **Yes — resurrected a 9 h DEAD session** |
 | **L4** | Master-token re-mint | No | **[FUTURE]** | Yes, by design (not built) |
@@ -379,7 +379,7 @@ Escalation, cheapest first. Each layer is a fallback for the one below it.
 | **L6** | Manual `gemiterm login` | Yes (headed) | **[CURRENT]** | Yes (human-driven) |
 | **L7** | OS-scheduled `gemiterm auth refresh` | Yes (L3 inside) | **[PLANNED]** | Prevents decay rather than reviving |
 
-### 4.1 L1 — HTTP `RotateCookies` POST **[PLANNED]**
+### 4.1 L1 — HTTP `RotateCookies` POST **[CURRENT — wired into recovery (T5, ticket #43)]**
 
 Fires once per CLI invocation, best-effort, before the first RPC. Wire in
 [§5](#5--the-rotatecookies-primitive). Guards:
@@ -1015,6 +1015,52 @@ do not re-litigate them.
       safety) + tests/auth/rotation-client.test.ts (wire contract, OSID
       strip, mint parsing, withheld/401/400/network classification, guards,
       CAS merge).
+  - T5 slice (ticket #43) — recovery verdict ladder rewritten; rotation
+    failure is no longer terminal on an authenticated session:
+    - `RecoveryRung.recover` (`src/auth/recovery.ts`) now runs: await
+      in-flight rotation (unchanged, `CookieSession.recover`) → **L1**
+      `RotationClient.rotate` (fast, no browser; a mint ⇒ re-arm + success
+      without opening any browser — pinned by a driver-fake spawn counter) →
+      **L3** `rotatePsidts` under `recover-<profile>` (only when L1 was
+      ineligible / withheld / definitive-401 / failed; guard shapes
+      `rateLimited` and `inFlight` skip L3 — a rotation just landed or is
+      still running, so the verdict rung decides) → **verdict rung**: the
+      session classifier (`init GET + listChats`) runs BEFORE any fatal
+      error. `live` OR `phantom` ⇒ recovery SUCCEEDS (re-arm from the
+      stored jar; no error). `dead` ⇒ fatal `AuthenticationError`. A
+      classifier that throws/unreachable ⇒ the existing generic
+      `Session refresh failed …` wrap — never a signed-out claim without a
+      verdict.
+    - **Phantom is authenticated** (ticket-text correction): the ticket body
+      said classifier `phantom`/`dead` ⇒ fatal; that is wrong for `phantom` —
+      a phantom session is a signed-in session with zero chats
+      (`SessionState`, `src/core/types.ts`). Recovery SUCCEEDS on `phantom`,
+      identically to `live`. The fatal path is exclusive to `dead` and to
+      unreachable/exception classifier failures (generic message).
+    - Pinned-message change (deliberate, invariant-rotation-single-flight):
+      OLD `Could not rotate __Secure-1PSIDTS for profile '<p>' (no change
+      from baseline within the rotate budget) - the browser session appears
+      signed out server-side. Run 'gemiterm auth' to re-authenticate.` → NEW
+      `Session for profile '<p>' confirmed signed out server-side by the
+      live session check (rotation could not refresh __Secure-1PSIDTS). Run
+      'gemiterm auth' to re-authenticate.` The string `signed out
+      server-side` is now emitted ONLY after a confirming `dead` verdict
+      (doc anti-pattern 3: rotation outcomes are never a liveness oracle);
+      the error also now carries `{profileName, sessionState: "dead"}`.
+    - Wiring: `createCookieSession` (`src/auth/cookie-session.ts`)
+      constructs the shared `RotationClient` (same `CookieStore` + logger)
+      and hands it to the rung alongside the classifier seam;
+      `waitForRotation`/await-in-flight semantics are untouched (pinned by
+      invariant-await-rotation); `browser-refresher.ts` internals and
+      `playwright-cli-driver.ts` argv untouched.
+    - Invariant coverage: tests/auth-regression/
+      invariant-rotation-single-flight.test.ts (verdict-ladder pins + the
+      classifier-gated signed-out message pin + L1-mint-never-spawns-browser
+      spawn counter), tests/auth/recovery.test.ts (ladder order, L3 trigger
+      set, live/phantom success, dead fatal, classifier-throw generic wrap,
+      re-arm on every success path),
+      tests/auth-regression/invariant-capture-integrity.test.ts (L3
+      on-disk propagation now behind an L1 no-mint gate).
 
 - **2026-08-15** — initial version. Embeds the 2026-08-15 ablation study
   (validated): PSIDTS as sole individually-required cookie, PSIDTS

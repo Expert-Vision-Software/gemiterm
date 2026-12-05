@@ -15,6 +15,7 @@ import { SessionClassifier, type SessionProbeResult } from "./session-classifier
 export type { SessionProbeResult } from "./session-classifier.ts";
 import { BrowserRefresher, type RefresherDriver, type RotationResult } from "./browser-refresher.ts";
 import { RecoveryRung } from "./recovery.ts";
+import { RotationClient } from "./rotation-client.ts";
 import { PlaywrightCliDriver, isBrowserClosedError } from "../services/playwright-cli-driver.ts";
 import {
   GEMINI_APP_URL,
@@ -503,9 +504,12 @@ export function createCookieSession(deps: CreateCookieSessionDeps): CookieSessio
   });
 
   let session!: CookieSession;
+  const rotationClient = new RotationClient({ cookieStore, logger });
   const recovery = new RecoveryRung({
+    rotationClient,
     refresher,
     cookieStore,
+    classifier,
     logger,
     rearm: async (profile) => session.ensureSession(profile),
   });

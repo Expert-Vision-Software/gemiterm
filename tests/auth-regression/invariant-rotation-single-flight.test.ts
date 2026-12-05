@@ -1,7 +1,10 @@
 // Invariant: single-flight detached rotation + de-raced recovery (fix-
-// rotation-dead-end). Drives the real lock file, the real spawn gate, and the
-// real CookieSession recovery seam against on-disk truth. The detached runner
-// is simulated by a side-write of a rotated jar, per the suite convention.
+// rotation-dead-end) + the T5 verdict ladder (ticket #43): recovery runs
+// L1 HTTP RotateCookies → L3 browser rotation → classifier verdict, and the
+// fatal signed-out verdict exists ONLY on a confirming `dead` classification.
+// Drives the real lock file, the real spawn gate, and the real CookieSession
+// recovery seam against on-disk truth. The detached runner is simulated by a
+// side-write of a rotated jar, per the suite convention.
 import { describe, test, expect, beforeEach, afterEach, mock } from "bun:test";
 import { join } from "node:path";
 import { existsSync, utimesSync } from "node:fs";
@@ -10,8 +13,9 @@ import { CookieStore } from "../../src/auth/cookie-store.ts";
 import { makeRunnerLock } from "../../src/auth/refresh-runner-lock.ts";
 import { spawnDetachedRefreshRunner } from "../../src/auth/refresh-runner.ts";
 import { RecoveryRung } from "../../src/auth/recovery.ts";
+import { BrowserRefresher } from "../../src/auth/browser-refresher.ts";
 import { postNovFullJar } from "./fixtures.ts";
-import { TEST_DIR, setupIsolation, teardownIsolation, makeSessionDeps, makeSession, psidtsValue, withPsidts, makeLogger } from "./harness.ts";
+import { TEST_DIR, setupIsolation, teardownIsolation, makeSessionDeps, makeSession, makeDriver, psidtsValue, withPsidts, makeLogger } from "./harness.ts";
 
 beforeEach(setupIsolation);
 afterEach(teardownIsolation);
@@ -131,8 +135,12 @@ describe("auth-regression: recovery session name + wait ceiling", () => {
     const jar = postNovFullJar();
     const rotatePsidts = mock(async () => ({ rotated: true }));
     const rung = new RecoveryRung({
+      // L1 yields no mint (ineligible) so the ladder reaches the L3 browser
+      // rung whose session-name contract this test pins.
+      rotationClient: { rotate: mock(async () => ({ rotated: false, ineligible: true })) },
       refresher: { rotatePsidts },
       cookieStore: { load: mock(async () => ({ cookies: jar })) },
+      classifier: { classify: mock(async () => "dead" as const) },
       rearm: mock(async () => ({ secure_1psid: "psid", secure_1psidts: "ts", cookies: postNovFullJar() })),
       logger: makeLogger() as never,
     });
@@ -149,14 +157,88 @@ describe("auth-regression: recovery session name + wait ceiling", () => {
     expect(waitMs).toBeGreaterThanOrEqual(75_000);
   });
 
-  test("rotation failure names the signed-out-server-side condition", async () => {
+  test("a confirmed dead verdict names the signed-out-server-side condition", async () => {
+    // T5 (ticket #43): the string is now classifier-gated. The old message
+    // ("Could not rotate __Secure-1PSIDTS ... (no change from baseline within
+    // the rotate budget) - the browser session appears signed out server-side")
+    // inferred sign-out from rotation failure alone; the new one fires only
+    // after the live session check confirms `dead`.
     const rung = new RecoveryRung({
+      rotationClient: { rotate: mock(async () => ({ rotated: false, ineligible: true })) },
       refresher: { rotatePsidts: mock(async () => ({ rotated: false })) },
       cookieStore: { load: mock(async () => ({ cookies: postNovFullJar() })) },
+      classifier: { classify: mock(async () => "dead" as const) },
       rearm: mock(async () => { throw new Error("unreachable"); }),
       logger: makeLogger() as never,
     });
 
-    await expect(rung.recover("p")).rejects.toThrow(/signed out server-side/);
+    await expect(rung.recover("p")).rejects.toThrow(/confirmed signed out server-side by the live session check/);
+    await expect(rung.recover("p")).rejects.toThrow(/Run 'gemiterm auth' to re-authenticate/);
+  });
+
+  test("no signed-out language without a confirming dead verdict", async () => {
+    // Rotation failure + an unreachable classifier ⇒ generic failure only.
+    const unreachableRung = new RecoveryRung({
+      rotationClient: { rotate: mock(async () => ({ rotated: false, ineligible: true })) },
+      refresher: { rotatePsidts: mock(async () => ({ rotated: false })) },
+      cookieStore: { load: mock(async () => ({ cookies: postNovFullJar() })) },
+      classifier: { classify: mock(async () => { throw new Error("probe unavailable"); }) },
+      rearm: mock(async () => { throw new Error("unreachable"); }),
+      logger: makeLogger() as never,
+    });
+    const err = await unreachableRung.recover("p").catch((e: unknown) => e as Error);
+    expect(err.message).toMatch(/Session refresh failed for profile 'p'/);
+    expect(err.message).not.toContain("signed out");
+
+    // Rotation failure on a live binding ⇒ NO error at all (the old terminal
+    // verdict is gone; ticket #43).
+    const liveRung = new RecoveryRung({
+      rotationClient: { rotate: mock(async () => ({ rotated: false, withheld: true })) },
+      refresher: { rotatePsidts: mock(async () => ({ rotated: false })) },
+      cookieStore: { load: mock(async () => ({ cookies: postNovFullJar() })) },
+      classifier: { classify: mock(async () => "live" as const) },
+      rearm: mock(async () => ({ secure_1psid: "psid", secure_1psidts: "ts", cookies: postNovFullJar() })),
+      logger: makeLogger() as never,
+    });
+    await expect(liveRung.recover("p")).resolves.toBeTruthy();
+  });
+});
+
+describe("auth-regression: L1 fast path (ticket #43)", () => {
+  test("an L1 mint completes recovery without spawning any browser", async () => {
+    const store = new CookieStore();
+    await store.saveFullJar("p", postNovFullJar());
+
+    // Driver-fake spawn counter: the real BrowserRefresher's ONLY route to a
+    // playwright process is driver.openHeadless — the counter must stay at
+    // zero when L1 mints.
+    const driver = makeDriver(postNovFullJar());
+    const refresher = new BrowserRefresher({ driver, cookieStore: store, logger: makeLogger() as never });
+    const rotationClient = { rotate: mock(async () => ({ rotated: true, minted: [] })) };
+    const recovery = new RecoveryRung({
+      rotationClient,
+      refresher,
+      cookieStore: store,
+      classifier: { classify: mock(async () => { throw new Error("verdict rung must not run after an L1 mint"); }) },
+      rearm: async (profile) => {
+        const { cookies } = await store.load(profile);
+        return { secure_1psid: "psid", secure_1psidts: psidtsValue(cookies) ?? null, cookies };
+      },
+      logger: makeLogger() as never,
+    });
+
+    // Real CookieSession with the real rung wired in; a fresh jar means no
+    // rotation is in flight, so recover() goes straight to the ladder.
+    const deps = makeSessionDeps({ cookieStore: store, recovery });
+    const session = makeSession(deps);
+    await session.ensureSession("p");
+    expect(session.rotationInFlight("p")).toBe(false);
+
+    const armed = await session.recover("p");
+
+    expect(armed.secure_1psid).toBe("psid");
+    expect(rotationClient.rotate).toHaveBeenCalledTimes(1);
+    expect(driver.openHeadless.mock.calls.length).toBe(0);
+    expect(driver.openHeadless).not.toHaveBeenCalled();
   });
 });

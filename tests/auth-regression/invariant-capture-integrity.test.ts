@@ -107,10 +107,16 @@ describe("auth-regression: PSIDTS rotation propagation", () => {
     const recoveredValue = `recovered-psidts-${Date.now()}`;
     const refresher = persistingRefresher(cookieStore, () => withPsidts(postNovFullJar(), recoveredValue));
 
-    // Real RecoveryRung; fakes only at the refresher seam (design.md D1).
+    // Real RecoveryRung; fakes only at the L1/refresher seams (design.md D1).
+    // L1 yields no mint (ineligible) so the ladder reaches the L3 browser
+    // rung whose on-disk propagation this test pins; the classifier must
+    // never run because L3 mints.
+    const classify = mock(async () => "dead" as const);
     const recovery = new RecoveryRung({
+      rotationClient: { rotate: mock(async () => ({ rotated: false, ineligible: true })) },
       refresher,
       cookieStore,
+      classifier: { classify },
       rearm: async (profile) => {
         const { cookies } = await cookieStore.load(profile);
         return { secure_1psid: "psid", secure_1psidts: psidtsValue(cookies) ?? null, cookies };
@@ -120,6 +126,7 @@ describe("auth-regression: PSIDTS rotation propagation", () => {
 
     const armed = await recovery.recover("test-profile");
     expect(armed.secure_1psidts).toBe(recoveredValue);
+    expect(classify).not.toHaveBeenCalled();
     expect(psidtsValue(JSON.parse(readFileSync(jarPath("test-profile"), "utf-8")).cookies)).toBe(recoveredValue);
   });
 });
