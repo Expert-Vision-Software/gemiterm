@@ -31,7 +31,7 @@ Gemini's web app has no public OAuth surface for what GemiTerm does. The CLI
 authenticates by carrying Google session cookies (`SID`, `__Secure-1PSID`,
 `__Secure-1PSIDTS`, and ~37 friends in a live jar) obtained from a real browser
 sign-in on a persistent Chromium profile, replayed through
-`gemini-web-sdk@2.2.0` (axios). Two clocks govern validity:
+`gemini-web-sdk@3.0.0` (axios). Two clocks govern validity:
 
 - **`__Secure-1PSIDTS` has a recommended rotation cadence of ~600 s**
   (self-reported by Google as `["identity.hfcr",600]` in the `RotateCookies`
@@ -137,7 +137,7 @@ withholds PSIDTS on the tested account.
 ## 1 · Problem statement
 
 GemiTerm automates the Gemini web app through its internal `batchexecute` RPC
-surface (`gemini-web-sdk@2.2.0`, axios transport). No API key, no OAuth scope,
+surface (`gemini-web-sdk@3.0.0`, axios transport). No API key, no OAuth scope,
 no service-account path. Every project that automates gemini.google.com does
 so with **scraped session cookies** from a logged-in browser.
 
@@ -229,9 +229,12 @@ Three facts drive the whole design:
    `accounts.google.com` (the `RotateCookies` POST), or the app homepage's own
    page JavaScript (a real page load). A client that only calls batchexecute
    silently drifts past the rotation window — exactly GemiTerm's failure mode.
-2. **`gemini-web-sdk@2.2.0` does no rotation of any kind.** It constructs its
-   client from ONLY `secure_1psid` + optional `secure_1psidts` (a 2-cookie
-   wire surface) and passively merges `Set-Cookie` responses after each call.
+2. **`gemini-web-sdk@3.0.0` does no rotation of any kind.** It passively
+   merges `Set-Cookie` responses after each call. (Through 2.2.0 it built its
+   jar from ONLY `secure_1psid` + optional `secure_1psidts`; 3.0.0 adds the
+   typed `cookies` constructor option for the full map — GemiTerm passes the
+   gemini-routable row set there, see the changelog entry for issue #50. The
+   wire is the same full-cookie `Cookie` header as the post-Nov fix.)
    No companion cookies are ever sent by the SDK; nothing proactive exists.
    Passive merging cannot fire once requests start failing — decay is
    irreversible from inside the SDK.
@@ -1046,6 +1049,19 @@ do not re-litigate them.
 
 ## Changelog
 
+- **2026-12-05** — gemini-web-sdk 3.0.0 adoption (issue #50, no wire change):
+  dependency `^2.3.0` → `^3.0.0` (TypeScript migration, dual ESM/CJS dist
+  build, `index.ts` entrypoint). `src/services/gemini-client-wrapper.ts` now
+  passes the full gemini-routable row set through the SDK's typed `cookies`
+  constructor option (`GeminiCookies`) instead of mutating `client.cookies`
+  after construction; the post-construction mutation is deleted.
+  `secure_1psid` is still passed as the SDK's documented fallback (option
+  entries take precedence). The no-drift invariant
+  (`tests/auth-regression/invariant-sdk-wire-surface.test.ts`) pins that the
+  constructor map equals the session classifier's routable header row set and
+  that no post-construction cookie write occurs — the on-the-wire `Cookie`
+  header is unchanged. Smoke tests pin the `require()` CJS resolution path
+  under Bun against the real 3.0.0 build.
 - **2026-12-05** — post-Nov auth adaptation: shared cookie-policy module +
   validator/wire/capture/rotation/recovery wiring (spec #38, tickets
   #39–#45; openspec/changes/adapt-auth-2026-11). Symptom:
