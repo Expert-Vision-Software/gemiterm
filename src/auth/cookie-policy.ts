@@ -107,7 +107,7 @@ export function secondaryBindingIsLive(rows: Cookie[]): boolean {
  * should always pass them.
  *
  * Tier-1 presence is deliberately expiry-agnostic (matching the name-only
- * PSID/SID presence checks and notebooklm-py's `MINIMUM_REQUIRED_COOKIES`
+ * PSID/SID presence checks and notebooklm-py's minimum-required-set
  * semantics); expiry awareness lives exclusively in the PSIDTS waiver via
  * {@link secondaryBindingIsLive}.
  */
