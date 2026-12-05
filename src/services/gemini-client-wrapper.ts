@@ -1,3 +1,4 @@
+import type { GeminiCookies, GeminiOptions } from "gemini-web-sdk";
 import type { ChatInfo, Cookie, Message } from "../core/types.ts";
 import type { Logger } from "../infrastructure/logger.ts";
 import type { ChatMetadata } from "./chat-metadata-storage.ts";
@@ -6,7 +7,7 @@ import { GeminiAPIError, AuthenticationError } from "../core/errors.ts";
 
 export interface GeminiClientDeps {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  Gemini: new (...args: any[]) => any;
+  Gemini: new (options?: GeminiOptions) => any;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   AuthError: new (...args: any[]) => any;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -106,7 +107,7 @@ export class GeminiClientService {
     // to the app host must be present — not just PSID(+PSIDTS). The typed
     // `cookies` constructor option (gemini-web-sdk 3.0.0) takes the whole map
     // at construction; `secure_1psid` stays as the SDK's documented fallback.
-    const cookies: Record<string, string> = {};
+    const cookies: GeminiCookies = {};
     for (const row of config.routableCookies ?? []) {
       cookies[row.name] = row.value;
     }

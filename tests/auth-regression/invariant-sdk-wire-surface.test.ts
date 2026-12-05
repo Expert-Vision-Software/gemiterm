@@ -134,7 +134,7 @@ describe("auth-regression: SDK wire surface (no-drift)", () => {
 });
 
 describe("auth-regression: SDK wire surface (wrapper population)", () => {
-  test("client.cookies receives every routed row (OSID included), not just PSID(+PSIDTS)", () => {
+  test("constructor cookies option receives every routed row (OSID included), not just PSID(+PSIDTS)", () => {
     const { deps, instances, constructorOpts, postConstructionWrites } = wireSpyDeps();
     const config = toSdkCookieConfig(postNovFullJar());
     new GeminiClientService(

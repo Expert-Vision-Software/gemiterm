@@ -31,7 +31,8 @@ Gemini's web app has no public OAuth surface for what GemiTerm does. The CLI
 authenticates by carrying Google session cookies (`SID`, `__Secure-1PSID`,
 `__Secure-1PSIDTS`, and ~37 friends in a live jar) obtained from a real browser
 sign-in on a persistent Chromium profile, replayed through
-`gemini-web-sdk@3.0.0` (axios). Two clocks govern validity:
+`gemini-web-sdk@3.0.0` (axios; wire unchanged since the 2.2.0 ablation build).
+Two clocks govern validity:
 
 - **`__Secure-1PSIDTS` has a recommended rotation cadence of ~600 s**
   (self-reported by Google as `["identity.hfcr",600]` in the `RotateCookies`
@@ -137,7 +138,8 @@ withholds PSIDTS on the tested account.
 ## 1 · Problem statement
 
 GemiTerm automates the Gemini web app through its internal `batchexecute` RPC
-surface (`gemini-web-sdk@3.0.0`, axios transport). No API key, no OAuth scope,
+surface (`gemini-web-sdk@3.0.0`, axios transport; wire unchanged since the
+2.2.0 ablation build). No API key, no OAuth scope,
 no service-account path. Every project that automates gemini.google.com does
 so with **scraped session cookies** from a logged-in browser.
 
@@ -342,8 +344,8 @@ Which cookies does Google *actually* require? This backs the validation gate
 ([§8](#8--validation-gating-and-the-status-probe-current)).
 
 **Method.** A raw-`fetch` harness (Bun, Windows) replicating the
-`gemini-web-sdk@2.2.0` wire — verified by live probing, not by trusting the
-SDK. Cookie selection implemented RFC 6265 domain/path/expiry rules
+`gemini-web-sdk@2.2.0` wire (the ablation build; the 3.0.0 wire is unchanged) —
+verified by live probing, not by trusting the SDK. Cookie selection implemented RFC 6265 domain/path/expiry rules
 independently; jars in-memory only; nothing persisted; no cookie values
 logged; 4 s pacing between probes; 3× replication of the stress matrix. Zero
 gemiterm auth code involved. Environment: account `dhb-zeek` (personal,
@@ -736,7 +738,8 @@ collapse onto one throttle slot.
 ## 6 · The Gemini wire protocol (reproduction harness)
 
 Everything here is **[VALIDATED]** byte-level: extracted from
-`gemini-web-sdk@2.2.0` and confirmed by live probing. Another agent must be
+`gemini-web-sdk@2.2.0` (the ablation build; the 3.0.0 wire is unchanged) and
+confirmed by live probing. Another agent must be
 able to rebuild the ablation harness from this section alone. No cookie values
 anywhere — substitute `<value>`.
 
