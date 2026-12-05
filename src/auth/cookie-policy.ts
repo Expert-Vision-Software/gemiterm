@@ -25,6 +25,7 @@ import {
   OSID_REQUIRED_DOMAIN,
   PSIDTS_COOKIE_NAME,
   PSID_COOKIE_NAME,
+  SECONDARY_BINDING_PAIR_NAMES,
   SECONDARY_BINDING_TRIPLE_NAMES,
   SID_COOKIE_NAME,
 } from "./auth-constants.ts";
@@ -151,4 +152,27 @@ export function missingRequiredCookies(names: Set<string>, rows?: Cookie[]): Set
     }
   }
   return missing;
+}
+
+/**
+ * Whether a RotateCookies POST is worth attempting for this name set: `SID`
+ * plus a rotatable binding anchor (`OSID`, or the `APISID`+`SAPISID` pair).
+ *
+ * Deliberately weaker than {@link hasValidSecondaryBinding}: the LSID
+ * conjunct is dropped. Rotation POSTs to accounts.google.com, and whether
+ * that hop can itself re-establish the accounts-side session (supplying a
+ * missing LSID) has not been ablated — requiring the post-recovery condition
+ * before attempting recovery would gate off the rotation that might satisfy
+ * it (notebooklm-py #2061 failure shape). The cost of this asymmetry when
+ * wrong is one wasted POST; the strict version's cost is a recoverable
+ * session left unrecovered.
+ */
+export function rotateEligible(names: Set<string>): boolean {
+  if (!names.has(SID_COOKIE_NAME)) {
+    return false;
+  }
+  if (names.has(OSID_COOKIE_NAME)) {
+    return true;
+  }
+  return SECONDARY_BINDING_PAIR_NAMES.every((name) => names.has(name));
 }

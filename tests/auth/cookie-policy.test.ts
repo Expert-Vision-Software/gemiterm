@@ -254,3 +254,42 @@ describe("missingRequiredCookies (rows-aware variant)", () => {
     expect(missingRequiredCookies(names, rows)).toEqual(new Set(["__Secure-1PSID"]));
   });
 });
+
+describe("rotateEligible", () => {
+  test("SID + OSID is eligible", () => {
+    expect(rotateEligible(new Set(["SID", "OSID"]))).toBe(true);
+  });
+
+  test("SID + APISID+SAPISID is eligible WITHOUT LSID (deliberately weaker than session binding)", () => {
+    expect(rotateEligible(new Set(["SID", "APISID", "SAPISID"]))).toBe(true);
+  });
+
+  test("missing SID is never eligible", () => {
+    expect(rotateEligible(new Set(["OSID"]))).toBe(false);
+    expect(rotateEligible(new Set(["APISID", "SAPISID"]))).toBe(false);
+    expect(rotateEligible(new Set(["OSID", "APISID", "SAPISID"]))).toBe(false);
+  });
+
+  test("SID + LSID alone is not eligible (LSID is not a rotatable anchor)", () => {
+    expect(rotateEligible(new Set(["SID", "LSID"]))).toBe(false);
+  });
+
+  test("SID + full triple is eligible", () => {
+    expect(rotateEligible(new Set(["SID", "APISID", "SAPISID", "LSID"]))).toBe(true);
+  });
+
+  test("__Secure-OSID does not make an eligible set", () => {
+    expect(rotateEligible(new Set(["SID", "__Secure-OSID", "APISID", "SAPISID"]))).toBe(true);
+    expect(rotateEligible(new Set(["SID", "__Secure-OSID"]))).toBe(false);
+  });
+
+  test("empty set is not eligible", () => {
+    expect(rotateEligible(new Set())).toBe(false);
+  });
+
+  test("rotate eligibility is weaker than session-validity binding (pinned asymmetry)", () => {
+    const names = new Set(["SID", "APISID", "SAPISID"]);
+    expect(rotateEligible(names)).toBe(true);
+    expect(hasValidSecondaryBinding(names)).toBe(false);
+  });
+});
